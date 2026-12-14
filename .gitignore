@@ -1,0 +1,23 @@
+# Build outputs
+build/
+out/
+dist/
+
+# CMake / vcpkg
+CMakeUserPresets.json
+vcpkg_installed/
+
+# IDE / Editor
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+
+# Compiled binaries & logs
+*.dll
+*.lib
+*.exp
+*.pdb
+*.obj
+*.log
