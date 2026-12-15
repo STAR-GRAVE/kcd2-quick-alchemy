@@ -21,6 +21,7 @@
 #include "KCSE/KCSEAPI.h"
 #include "Offsets/vtables/IInput.h"
 #include "alchemy/RecipeService.h"
+#include "crysystem/CCryAction.h"
 #include "crysystem/SSystemGlobalEnvironment.h"
 #include "hooks/AlchemyHooks.h"
 #include "ui/AlchemyPanel.h"
@@ -52,6 +53,10 @@ std::atomic<int> g_imeLineHeight{20};
 bool g_imeSessionActive = false;
 bool g_gameHadImeContext = false;
 bool g_imeCurrentlyEnabled = false;
+
+// Main-thread-only pause state (accessed exclusively via KCSE TaskInterface)
+bool g_gamePausedByMod = false;
+constexpr uint16_t kPauseSourceSlot = 0;
 
 std::atomic<DWORD> g_presentThreadId{0};
 std::atomic<ID3D12Device*> g_device{nullptr};
@@ -283,10 +288,32 @@ void ApplyImGuiStyleAndFonts()
     }
 }
 
+void ApplyGamePauseOnMainThread()
+{
+    const bool wantPause = g_panelOpen.load(std::memory_order_acquire);
+    if (wantPause == g_gamePausedByMod)
+        return;
+
+    auto* fw = CCryAction::GetInstance();
+    if (!fw)
+        return;
+
+    using PauseGameFn = void(__fastcall*)(Offsets::IGameFramework*, bool, uint16_t, bool);
+    auto** vtbl = *reinterpret_cast<void***>(fw);
+    auto pauseGame = reinterpret_cast<PauseGameFn>(vtbl[13]);
+    if (!pauseGame)
+        return;
+
+    pauseGame(fw, wantPause, kPauseSourceSlot, false);
+    g_gamePausedByMod = wantPause;
+    spdlog::info("Game pause state synced: paused={} (source={})", wantPause, kPauseSourceSlot);
+}
+
 void SyncGameInputLock(bool open)
 {
     if (auto* kcse = KCSE::GetTaskInterface()) {
         kcse->AddTask([open]() {
+            ApplyGamePauseOnMainThread();
             auto* env = SSystemGlobalEnvironment::GetInstance();
             if (env && env->pInput) {
                 env->pInput->EnableEventPosting(!open);

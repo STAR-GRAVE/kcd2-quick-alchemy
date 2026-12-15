@@ -4,7 +4,7 @@
     <name>KCD2 Quick Alchemy</name>
     <description>Hotkey (F2) searchable alchemy recipe panel and vanilla-rule instant brewing at alchemy benches.</description>
     <author>DeathNote</author>
-    <version>1.0.0</version>
+    <version>1.0.1</version>
     <created_on>2026-12-13</created_on>
     <dependencies></dependencies>
     <modid>kcd_quick_alchemy</modid>
