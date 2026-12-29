@@ -51,7 +51,8 @@ void DrawContainerCountCell(
     const char* containerLabel,
     bool available,
     const ContainerHerbCounts& counts,
-    bool hasDriedVariant)
+    bool hasFreshState,
+    bool hasDriedState)
 {
     if (!available) {
         ImGui::TextDisabled("-");
@@ -74,8 +75,10 @@ void DrawContainerCountCell(
         ImGui::BeginTooltip();
         ImGui::Text("%s明细（共 %d）", containerLabel, total);
         ImGui::Separator();
-        ImGui::Text("新鲜：%d", counts.fresh);
-        if (hasDriedVariant) {
+        if (hasFreshState) {
+            ImGui::Text("新鲜：%d", counts.fresh);
+        }
+        if (hasDriedState) {
             ImGui::Text("晒干：%d", counts.dried);
         }
         if (counts.decayed > 0) {
@@ -138,10 +141,13 @@ void DrawAlchemyPanel(bool* pOpen)
     }
 
     // Status summary line
+    const int extraYieldDisplay =
+        static_cast<int>(std::floor(snap.rules.alaMod.Eval(static_cast<float>(1 + snap.rules.bundleAlchemistBonus)))) - 1;
+    const float apqBonusDisplay = snap.rules.apqMod.Eval(1.0f) - 1.0f;
     ImGui::TextDisabled("炼金等级进度: %d%% | 天赋加成: 额外产出 +%d 瓶 | 品质容错 +%0.2f | 夜间黑魔法 +%0.2f | 秘中之秘: %s",
                         snap.rules.alchemySkillPercent,
-                        snap.rules.extraYieldFromPerks + snap.rules.bundleAlchemistBonus,
-                        snap.rules.apqBonus,
+                        (std::max)(extraYieldDisplay, 0),
+                        apqBonusDisplay,
                         snap.rules.bapBonus,
                         snap.rules.hasSecretOfSecrets ? "已解锁" : "未解锁");
     ImGui::Separator();
@@ -244,20 +250,15 @@ void DrawAlchemyPanel(bool* pOpen)
 
         const int maxCraftBag = selected->maxCraftable;
         const int maxCraftAll = selected->maxCraftableWithStorage;
-        if (maxCraftAll <= 0) {
-            brewCount = 1;
-        } else {
-            brewCount = std::clamp(brewCount, 1, maxCraftAll);
-        }
-        const int effectiveBatches = (std::max)(brewCount, 1);
+        brewCount = (maxCraftAll <= 0) ? 1 : std::clamp(brewCount, 1, maxCraftAll);
 
         ImGui::Spacing();
         ImGui::Text("基底液体：%s    |    背包可炼：%d 次    |    含马包/仓库：%d 次",
                     selected->baseName.c_str(), maxCraftBag, maxCraftAll);
 
         ImGui::Spacing();
-        const std::string reqHeader = (effectiveBatches > 1)
-            ? ("需求(x" + std::to_string(effectiveBatches) + ")###ReqCol")
+        const std::string reqHeader = (brewCount > 1)
+            ? ("需求(x" + std::to_string(brewCount) + ")###ReqCol")
             : "需求###ReqCol";
 
         if (ImGui::BeginTable("##IngTable", 7, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
@@ -273,9 +274,11 @@ void DrawAlchemyPanel(bool* pOpen)
             for (size_t idx = 0; idx < selected->ingredients.size(); ++idx) {
                 const auto& ing = selected->ingredients[idx];
                 ImGui::TableNextRow();
-                const int needed = ing.NeededForBatches(effectiveBatches);
+                const int needed = ing.NeededForBatches(brewCount);
                 const bool bagEnough = ing.TotalAvailable() >= needed;
-                const bool canRestock = ing.CanRestockForBatches(effectiveBatches);
+                const bool canRestock = ing.CanRestockForBatches(brewCount);
+                const bool hasFreshState = !ing.isZeroDecayHerb;
+                const bool hasDriedState = ing.hasDriedVariant || ing.isZeroDecayHerb;
 
                 ImGui::TableSetColumnIndex(0);
                 if (bagEnough)
@@ -287,14 +290,16 @@ void DrawAlchemyPanel(bool* pOpen)
 
                 ImGui::TableSetColumnIndex(1);
                 ImGui::Text("%d", needed);
-                if (effectiveBatches > 1 && ImGui::IsItemHovered()) {
+                if (brewCount > 1 && ImGui::IsItemHovered()) {
                     ImGui::BeginTooltip();
-                    ImGui::Text("单次 %d × %d 份 = %d", ing.requiredQty, effectiveBatches, needed);
+                    ImGui::Text("单次 %d × %d 份 = %d", ing.requiredQty, brewCount, needed);
                     ImGui::EndTooltip();
                 }
 
                 ImGui::TableSetColumnIndex(2);
-                if (ing.decayedCount > 0) {
+                if (!hasFreshState) {
+                    ImGui::TextDisabled("-");
+                } else if (ing.decayedCount > 0) {
                     if (ing.freshCount == 0)
                         ImGui::TextColored(ImVec4(0.95f, 0.65f, 0.25f, 1.0f), "%d / 变质%d", ing.freshCount, ing.decayedCount);
                     else
@@ -304,24 +309,24 @@ void DrawAlchemyPanel(bool* pOpen)
                 }
 
                 ImGui::TableSetColumnIndex(3);
-                if (ing.hasDriedVariant)
+                if (hasDriedState)
                     ImGui::Text("%d", ing.driedCount);
                 else
                     ImGui::TextDisabled("-");
 
                 ImGui::TableSetColumnIndex(4);
-                DrawContainerCountCell("马包", snap.hasHorseInventory, ing.horse, ing.hasDriedVariant);
+                DrawContainerCountCell("马包", snap.hasHorseInventory, ing.horse, hasFreshState, hasDriedState);
 
                 ImGui::TableSetColumnIndex(5);
-                DrawContainerCountCell("仓库", snap.hasStashInventory, ing.stash, ing.hasDriedVariant);
+                DrawContainerCountCell("仓库", snap.hasStashInventory, ing.stash, hasFreshState, hasDriedState);
 
                 ImGui::TableSetColumnIndex(6);
                 if (canRestock) {
-                    const int shortfall = ing.ShortfallForBatches(effectiveBatches);
+                    const int shortfall = ing.ShortfallForBatches(brewCount);
                     ImGui::PushID(static_cast<int>(idx));
                     if (ImGui::SmallButton("补齐")) {
                         QuickBrew::QueueRestockIngredient(
-                            selected->recipeId, ing.freshGuid, effectiveBatches, cfg.preferFreshHerbs);
+                            selected->recipeId, ing.freshGuid, brewCount, cfg.preferFreshHerbs);
                     }
                     if (ImGui::IsItemHovered()) {
                         ImGui::BeginTooltip();
@@ -361,12 +366,12 @@ void DrawAlchemyPanel(bool* pOpen)
         if (ImGui::Button("最大")) brewCount = maxCraftAll;
         ImGui::EndDisabled();
 
-        const bool bagEnoughForBrew = (maxCraftAll > 0 && maxCraftBag >= effectiveBatches);
-        const bool canRestockAllForBrew = (maxCraftAll > 0 && !bagEnoughForBrew && maxCraftAll >= effectiveBatches);
+        const bool bagEnoughForBrew = (maxCraftAll > 0 && maxCraftBag >= brewCount);
+        const bool canRestockAllForBrew = (maxCraftAll > 0 && !bagEnoughForBrew && maxCraftAll >= brewCount);
 
         if (bagEnoughForBrew) {
             const BrewPlanPreview preview =
-                ComputeVanillaBrewPlan(*selected, snap.rules, effectiveBatches, cfg.preferFreshHerbs);
+                ComputeVanillaBrewPlan(*selected, snap.rules, brewCount, cfg.preferFreshHerbs);
 
             if (preview.valid) {
                 ImGui::Text("预计产出：共 %d 瓶，+%d 炼金经验",
@@ -413,13 +418,13 @@ void DrawAlchemyPanel(bool* pOpen)
         } else if (canRestockAllForBrew) {
             ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.35f, 1.0f),
                                "背包材料不足以炼制 %d 份，但马包/仓库总量足够，可一键补齐。",
-                               effectiveBatches);
+                               brewCount);
             ImGui::Spacing();
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.42f, 0.66f, 1.0f));
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.26f, 0.52f, 0.78f, 1.0f));
             ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.16f, 0.34f, 0.54f, 1.0f));
             if (ImGui::Button("一键补齐全部缺料", ImVec2(200.0f, 36.0f))) {
-                QuickBrew::QueueRestockRecipe(selected->recipeId, effectiveBatches, cfg.preferFreshHerbs);
+                QuickBrew::QueueRestockRecipe(selected->recipeId, brewCount, cfg.preferFreshHerbs);
             }
             ImGui::PopStyleColor(3);
         } else {

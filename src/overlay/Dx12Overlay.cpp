@@ -27,6 +27,7 @@
 #include "ui/AlchemyPanel.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+extern ImGuiKey ImGui_ImplWin32_KeyEventToImGuiKey(WPARAM wParam, LPARAM lParam);
 
 namespace QuickAlchemy::Overlay {
 
@@ -53,11 +54,16 @@ struct QueuedWinMsg {
     UINT msg;
     WPARAM wParam;
     LPARAM lParam;
+    bool ctrl;
+    bool shift;
+    bool alt;
+    bool super;
 };
 
 constexpr size_t kMaxQueuedWinMsgs = 512;
 std::mutex g_winMsgMutex;
 std::vector<QueuedWinMsg> g_winMsgQueue;
+std::atomic<bool> g_wantTextInput{false};
 
 const UINT g_msgSyncIme = RegisterWindowMessageW(L"KCD2QuickAlchemy_SyncIme");
 std::atomic<bool> g_imeWantVisible{false};
@@ -65,10 +71,11 @@ std::atomic<int> g_imePosX{0};
 std::atomic<int> g_imePosY{0};
 std::atomic<int> g_imeLineHeight{20};
 
-// Window-thread-only IME state (accessed exclusively in HookedWndProc)
+// Window-thread-only IME / key-up state (accessed exclusively in HookedWndProc)
 bool g_imeSessionActive = false;
 bool g_gameHadImeContext = false;
 bool g_imeCurrentlyEnabled = false;
+uint32_t g_swallowKeyUpVk = 0;
 
 // Main-thread-only pause/input-lock state (accessed exclusively via KCSE TaskInterface)
 bool g_gamePausedByMod = false;
@@ -383,9 +390,14 @@ bool IsImGuiQueuedMessage(UINT msg)
 
 void EnqueueWinMsg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
+    const bool ctrl = (::GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool shift = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    const bool alt = (::GetKeyState(VK_MENU) & 0x8000) != 0;
+    const bool super = ((::GetKeyState(VK_LWIN) | ::GetKeyState(VK_RWIN)) & 0x8000) != 0;
+
     std::lock_guard lock(g_winMsgMutex);
     if (g_winMsgQueue.size() < kMaxQueuedWinMsgs) {
-        g_winMsgQueue.push_back({hwnd, msg, wParam, lParam});
+        g_winMsgQueue.push_back({hwnd, msg, wParam, lParam, ctrl, shift, alt, super});
     }
 }
 
@@ -394,7 +406,59 @@ void EnqueueKillFocusAndClearQueue()
     std::lock_guard lock(g_winMsgMutex);
     g_winMsgQueue.clear();
     if (HWND hwnd = g_hwnd.load(std::memory_order_acquire)) {
-        g_winMsgQueue.push_back({hwnd, WM_KILLFOCUS, 0, 0});
+        g_winMsgQueue.push_back({hwnd, WM_KILLFOCUS, 0, 0, false, false, false, false});
+    }
+}
+
+void DrainQueuedWinMsgsToImGui()
+{
+    std::vector<QueuedWinMsg> queuedMsgs;
+    {
+        std::lock_guard msgLock(g_winMsgMutex);
+        queuedMsgs.swap(g_winMsgQueue);
+    }
+
+    ImGuiIO& io = ImGui::GetIO();
+    for (const auto& m : queuedMsgs) {
+        if (m.msg == WM_KEYDOWN || m.msg == WM_KEYUP ||
+            m.msg == WM_SYSKEYDOWN || m.msg == WM_SYSKEYUP) {
+            if (m.wParam < 256) {
+                const bool isKeyDown = (m.msg == WM_KEYDOWN || m.msg == WM_SYSKEYDOWN);
+                io.AddKeyEvent(ImGuiMod_Ctrl, m.ctrl);
+                io.AddKeyEvent(ImGuiMod_Shift, m.shift);
+                io.AddKeyEvent(ImGuiMod_Alt, m.alt);
+                io.AddKeyEvent(ImGuiMod_Super, m.super);
+
+                const ImGuiKey key = ImGui_ImplWin32_KeyEventToImGuiKey(m.wParam, m.lParam);
+                const int vk = static_cast<int>(m.wParam);
+                const int scancode = static_cast<int>(LOBYTE(HIWORD(m.lParam)));
+                if (key == ImGuiKey_PrintScreen && !isKeyDown) {
+                    io.AddKeyEvent(key, true);
+                    io.SetKeyEventNativeData(key, vk, scancode);
+                }
+                if (key != ImGuiKey_None) {
+                    io.AddKeyEvent(key, isKeyDown);
+                    io.SetKeyEventNativeData(key, vk, scancode);
+                }
+                const bool isExt = (HIWORD(m.lParam) & KF_EXTENDED) != 0;
+                if (vk == VK_SHIFT) {
+                    const bool right = (MapVirtualKeyW(static_cast<UINT>(scancode), MAPVK_VSC_TO_VK_EX) == VK_RSHIFT);
+                    io.AddKeyEvent(right ? ImGuiKey_RightShift : ImGuiKey_LeftShift, isKeyDown);
+                } else if (vk == VK_CONTROL) {
+                    io.AddKeyEvent(isExt ? ImGuiKey_RightCtrl : ImGuiKey_LeftCtrl, isKeyDown);
+                } else if (vk == VK_MENU) {
+                    io.AddKeyEvent(isExt ? ImGuiKey_RightAlt : ImGuiKey_LeftAlt, isKeyDown);
+                }
+            }
+            continue;
+        }
+        if (m.msg >= WM_MOUSEFIRST && m.msg <= WM_MOUSELAST) {
+            io.AddKeyEvent(ImGuiMod_Ctrl, m.ctrl);
+            io.AddKeyEvent(ImGuiMod_Shift, m.shift);
+            io.AddKeyEvent(ImGuiMod_Alt, m.alt);
+            io.AddKeyEvent(ImGuiMod_Super, m.super);
+        }
+        ImGui_ImplWin32_WndProcHandler(m.hwnd, m.msg, m.wParam, m.lParam);
     }
 }
 
@@ -550,8 +614,26 @@ BOOL WINAPI HookedSetCursorPos(int X, int Y)
     return g_origSetCursorPos(X, Y);
 }
 
+bool ShouldDeferToggleToTextInput(uint32_t vk)
+{
+    if (!g_panelOpen.load(std::memory_order_acquire) ||
+        !g_wantTextInput.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if ((vk >= VK_F1 && vk <= VK_F24) || vk == VK_INSERT) {
+        return false;
+    }
+    return true;
+}
+
 bool TryTriggerToggle(const char* source)
 {
+    const bool openNow = g_panelOpen.load(std::memory_order_acquire);
+    const bool atBench = Hooks::IsAtAlchemyBench();
+    if (!openNow && !atBench) {
+        return false;
+    }
+
     const uint64_t now = GetTickCount64();
     uint64_t prev = g_lastToggleTickMs.load(std::memory_order_acquire);
     if (now >= prev && (now - prev) < 180) {
@@ -561,16 +643,10 @@ bool TryTriggerToggle(const char* source)
         return false;
     }
 
-    const bool openNow = g_panelOpen.load(std::memory_order_acquire);
-    const bool atBench = Hooks::IsAtAlchemyBench();
     spdlog::info("Toggle hotkey ({}) via {}: panelOpen={}, atBench={}",
                  GetConfigSnapshot().toggleKeyName, source, openNow, atBench);
-
-    if (openNow || atBench) {
-        TogglePanel();
-        return true;
-    }
-    return false;
+    TogglePanel();
+    return true;
 }
 
 LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -580,6 +656,10 @@ LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         return 0;
     }
 
+    if (msg == WM_KILLFOCUS) {
+        g_swallowKeyUpVk = 0;
+    }
+
     const uint32_t toggleVk = GetToggleVirtualKey();
     const bool panelOpen = g_panelOpen.load(std::memory_order_acquire);
 
@@ -587,23 +667,32 @@ LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         ApplyImeStateOnWindowThread(hwnd);
     }
 
+    if ((msg == WM_KEYUP || msg == WM_SYSKEYUP) &&
+        g_swallowKeyUpVk != 0 && wParam == g_swallowKeyUpVk) {
+        g_swallowKeyUpVk = 0;
+        return 0;
+    }
+
     if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
         const bool isRepeat = (lParam & (1LL << 30)) != 0;
-        if (!isRepeat && wParam == toggleVk) {
-            if (TryTriggerToggle("WndProc") || panelOpen || Hooks::IsAtAlchemyBench()) {
+        const bool altDown = (lParam & (1LL << 29)) != 0;
+        if (!altDown && wParam == toggleVk && !ShouldDeferToggleToTextInput(toggleVk)) {
+            if (!isRepeat) {
+                if (TryTriggerToggle("WndProc")) {
+                    g_swallowKeyUpVk = toggleVk;
+                    return 0;
+                }
+            } else if (g_swallowKeyUpVk == toggleVk) {
                 return 0;
             }
         }
-        if (wParam == VK_ESCAPE && panelOpen) {
+        if (!altDown && wParam == VK_ESCAPE && panelOpen) {
             if (!isRepeat) {
                 ClosePanel();
+                g_swallowKeyUpVk = VK_ESCAPE;
             }
             return 0;
         }
-    } else if ((msg == WM_KEYUP || msg == WM_SYSKEYUP) &&
-               ((wParam == toggleVk && (panelOpen || Hooks::IsAtAlchemyBench())) ||
-                (wParam == VK_ESCAPE && panelOpen))) {
-        return 0;
     }
 
     if (panelOpen) {
@@ -611,7 +700,7 @@ LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             ApplyImeStateOnWindowThread(hwnd);
         }
 
-        if (msg == WM_SETCURSOR && LOWORD(lParam) == HTCLIENT) {
+        if (msg == WM_SETCURSOR && LOWORD(lParam) == HTCLIENT && GetForegroundWindow() == hwnd) {
             // Hide OS cursor in client area; ImGui renders software cursor (io.MouseDrawCursor = true).
             ::SetCursor(nullptr);
             return TRUE;
@@ -621,7 +710,7 @@ LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             EnqueueWinMsg(hwnd, msg, wParam, lParam);
         }
 
-        if (IsImeMessage(msg)) {
+        if (IsImeMessage(msg) || msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP || msg == WM_SYSCHAR) {
             return DefWindowProcW(hwnd, msg, wParam, lParam);
         }
 
@@ -709,7 +798,7 @@ void PollToggleHotkeyFallback()
     }
 
     const bool isDown = (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) != 0;
-    if (isDown && !s_wasDown) {
+    if (isDown && !s_wasDown && !ShouldDeferToggleToTextInput(vk)) {
         TryTriggerToggle("AsyncKeyState");
     }
     s_wasDown = isDown;
@@ -876,14 +965,7 @@ void RenderFrame(IDXGISwapChain3* swapChain)
     if (!queue)
         return;
 
-    std::vector<QueuedWinMsg> queuedMsgs;
-    {
-        std::lock_guard msgLock(g_winMsgMutex);
-        queuedMsgs.swap(g_winMsgQueue);
-    }
-    for (const auto& m : queuedMsgs) {
-        ImGui_ImplWin32_WndProcHandler(m.hwnd, m.msg, m.wParam, m.lParam);
-    }
+    DrainQueuedWinMsgsToImGui();
 
     ImGuiIO& io = ImGui::GetIO();
     io.MouseDrawCursor = true;
@@ -892,13 +974,14 @@ void RenderFrame(IDXGISwapChain3* swapChain)
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
 
-    bool open = g_panelOpen.load(std::memory_order_acquire);
+    bool open = true;
     UI::DrawAlchemyPanel(&open);
     if (!open) {
         ClosePanel();
     }
 
     ImGui::Render();
+    g_wantTextInput.store(open && io.WantTextInput, std::memory_order_release);
 
     const UINT backIdx = swapChain->GetCurrentBackBufferIndex();
     if (backIdx >= g_renderTargets.size() || !g_renderTargets[backIdx] || !g_allocators[backIdx])
@@ -996,9 +1079,72 @@ bool IsOtherSwapChain(const IDXGISwapChain* swapChain)
     return captured != nullptr && swapChain != captured;
 }
 
+bool EnsureCapturedSwapChain(IDXGISwapChain3* swapChain)
+{
+    IDXGISwapChain3* captured = g_capturedSwapChain.load(std::memory_order_acquire);
+    if (captured == nullptr || swapChain == captured)
+        return true;
+
+    HWND hwnd = g_hwnd.load(std::memory_order_acquire);
+    if (!hwnd)
+        return false;
+
+    DXGI_SWAP_CHAIN_DESC desc{};
+    if (FAILED(swapChain->GetDesc(&desc)) || desc.OutputWindow != hwnd)
+        return false;
+
+    std::lock_guard lock(g_dxMutex);
+    captured = g_capturedSwapChain.load(std::memory_order_acquire);
+    if (swapChain == captured)
+        return true;
+
+    spdlog::info("SwapChain recreated for HWND={} ({} -> {}); resetting render targets",
+                 static_cast<void*>(hwnd), static_cast<void*>(captured), static_cast<void*>(swapChain));
+
+    ReleaseRenderTargets();
+
+    ID3D12Device* oldDev = g_device.load(std::memory_order_acquire);
+    ID3D12Device* newDev = nullptr;
+    if (SUCCEEDED(swapChain->GetDevice(IID_PPV_ARGS(&newDev))) && newDev) {
+        if (newDev != oldDev) {
+            if (g_imguiInitialized) {
+                ImGui_ImplDX12_Shutdown();
+                ImGui_ImplWin32_Shutdown();
+                ImGui::DestroyContext();
+                g_imguiRtvFormat = DXGI_FORMAT_UNKNOWN;
+                g_imguiBufferCount = 0;
+                g_imguiInitialized = false;
+            }
+            if (g_srvHeap) {
+                g_srvHeap->Release();
+                g_srvHeap = nullptr;
+            }
+            if (ID3D12CommandQueue* uq = g_uploadQueue.exchange(nullptr, std::memory_order_acq_rel)) {
+                uq->Release();
+            }
+            g_presentThreadQueue.store(nullptr, std::memory_order_release);
+            g_lastDirectQueue.store(nullptr, std::memory_order_release);
+            g_device.store(newDev, std::memory_order_release);
+            if (oldDev) {
+                oldDev->Release();
+            }
+        } else {
+            newDev->Release();
+            if (g_imguiInitialized) {
+                ImGui_ImplDX12_InvalidateDeviceObjects();
+            }
+        }
+    } else if (g_imguiInitialized) {
+        ImGui_ImplDX12_InvalidateDeviceObjects();
+    }
+
+    g_capturedSwapChain.store(swapChain, std::memory_order_release);
+    return true;
+}
+
 void HandlePresent(IDXGISwapChain3* swapChain, UINT flags)
 {
-    if (IsOtherSwapChain(swapChain))
+    if (!EnsureCapturedSwapChain(swapChain))
         return;
 
     if (!t_inPresent && (flags & DXGI_PRESENT_TEST) == 0) {
@@ -1149,6 +1295,7 @@ void OpenPanelFromBenchPrompt()
 void ClosePanel()
 {
     g_openedFromBenchPrompt.store(false, std::memory_order_release);
+    g_wantTextInput.store(false, std::memory_order_release);
     bool expected = true;
     if (g_panelOpen.compare_exchange_strong(expected, false, std::memory_order_acq_rel)) {
         spdlog::info("Panel closed");

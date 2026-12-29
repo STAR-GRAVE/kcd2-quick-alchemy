@@ -4,7 +4,6 @@
 #include <spdlog/spdlog.h>
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -34,60 +33,23 @@ uint64_t g_lastRefreshMs = 0;
 bool g_loggedHorseFound = false;
 bool g_loggedStashFound = false;
 
-uint64_t NowMs()
-{
-    return static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch())
-            .count());
-}
-
 std::string LocalizeKey(const CryStringT<char>& rawKey)
 {
     if (rawKey.empty())
         return {};
 
-    std::string rawStr(rawKey.c_str());
-    std::string bareKey = (!rawStr.empty() && rawStr.front() == '@') ? rawStr.substr(1) : rawStr;
-    if (bareKey.empty())
-        return rawStr;
-
-    CryStringT<char> bareCry(bareKey.c_str());
-    CryStringT<char> standardized = wh::framework::C_LocalizedString::Standardize(bareCry);
-
+    const CryStringT<char> standardized = wh::framework::C_LocalizedString::Standardize(rawKey);
     auto* env = SSystemGlobalEnvironment::GetInstance();
     auto* sys = env ? env->pSystem : nullptr;
     auto* locMgr = sys ? sys->GetLocalizationManager() : nullptr;
 
-    auto tryAccept = [&](const CryStringT<char>& candidate, const char* extraReject = nullptr) -> std::string {
-        if (candidate.empty())
-            return {};
-        std::string res(candidate.c_str());
-        if (res == bareKey || res == rawStr || res.front() == '@')
-            return {};
-        if (extraReject && res == extraReject)
-            return {};
-        return res;
-    };
-
     CryStringT<char> out;
-    if (locMgr) {
-        if (locMgr->LocalizeLabel(bareKey.c_str(), out, false)) {
-            if (std::string res = tryAccept(out); !res.empty())
-                return res;
-        }
-        if (locMgr->LocalizeCryString(standardized, out, false)) {
-            if (std::string res = tryAccept(out, standardized.c_str()); !res.empty())
-                return res;
-        }
+    if (locMgr && locMgr->LocalizeCryString(standardized, out, false) &&
+        !out.empty() && out != standardized && out.c_str()[0] != '@') {
+        return std::string(out.c_str());
     }
 
-    if (wh::framework::C_LocalizedString::Localize(standardized, out, false)) {
-        if (std::string res = tryAccept(out, standardized.c_str()); !res.empty())
-            return res;
-    }
-
-    return rawStr;
+    return std::string(rawKey.c_str());
 }
 
 std::string GetItemDisplayName(const CryGUID& classGuid)
@@ -104,22 +66,6 @@ std::string GetItemDisplayName(const CryGUID& classGuid)
     return FormatGuidString(classGuid);
 }
 
-bool IsAlchemyBaseItem(const CryGUID& classGuid)
-{
-    auto* db = wh::entitymodule::C_ItemDatabase::GetInstance();
-    auto* classDef = db ? db->FindClassByGuid(classGuid) : nullptr;
-    return classDef && classDef->IsType(wh::entitymodule::E_ItemType::AlchemyBase);
-}
-
-CryGUID FindDriedVariant(const CryGUID& classGuid)
-{
-    auto* db = wh::entitymodule::C_ItemDatabase::GetInstance();
-    auto* classDef = db ? db->FindClassByGuid(classGuid) : nullptr;
-    if (!classDef || !classDef->IsType(wh::entitymodule::E_ItemType::Herb))
-        return CryGUID{};
-    return classDef->GetAsHerbItemClass()->m_driedItemId;
-}
-
 const char* GetBaseMaterialNameCN(uint8_t baseMaterial)
 {
     switch (baseMaterial) {
@@ -131,38 +77,46 @@ const char* GetBaseMaterialNameCN(uint8_t baseMaterial)
     }
 }
 
-struct InventoryItemCounts {
-    int fresh = 0;
-    int decayed = 0;
-
-    int Total() const { return fresh + decayed; }
-};
-
-std::unordered_map<CryGUID, InventoryItemCounts> BuildInventoryCounts(wh::entitymodule::C_Inventory* inventory)
+std::unordered_map<CryGUID, ContainerHerbCounts> BuildInventoryCounts(wh::entitymodule::C_Inventory* inventory)
 {
-    std::unordered_map<CryGUID, InventoryItemCounts> counts;
+    std::unordered_map<CryGUID, ContainerHerbCounts> counts;
     if (!inventory)
         return counts;
 
     for (wh::entitymodule::C_Item* item : inventory->m_items) {
-        if (!item || item->m_amount <= 0)
-            continue;
-        if ((item->m_flags & 2u) != 0) // excluded from inventory ops
+        if (!item || item->m_amount <= 0 || (item->m_flags & 2u) != 0)
             continue;
         auto* cls = item->GetClassData();
         if (!cls)
             continue;
 
-        // Matches WHGame 0x6C4184: only Herb items (E_ItemType::Herb = 0xA) can be decayed;
-        // non-herb ingredients always have quality 1.0f.
         auto& bucket = counts[cls->m_guid];
-        if (cls->IsType(wh::entitymodule::E_ItemType::Herb) && item->GetCondition() < 0.5f) {
-            bucket.decayed += item->m_amount;
-        } else {
-            bucket.fresh += item->m_amount;
+        switch (ClassifyItemHerbBucket(item, cls)) {
+        case HerbBucket::DriedOnly:   bucket.dried += item->m_amount; break;
+        case HerbBucket::DecayedOnly: bucket.decayed += item->m_amount; break;
+        case HerbBucket::FreshOnly:
+        default:                      bucket.fresh += item->m_amount; break;
         }
     }
     return counts;
+}
+
+PerkStatAffine ReadPerkStatAffine(wh::rpgmodule::C_Soul* soul, wh::rpgmodule::E_PerkStat statId)
+{
+    const float y1 = soul->GetPerkStatModifier(statId, 1.0f, nullptr);
+    const float y2 = soul->GetPerkStatModifier(statId, 2.0f, nullptr);
+    if (y1 > 0.0f && y2 > 0.0f) {
+        const float scale = y2 - y1;
+        return {scale, y1 - scale};
+    }
+
+    const float y100 = soul->GetPerkStatModifier(statId, 100.0f, nullptr);
+    const float y200 = soul->GetPerkStatModifier(statId, 200.0f, nullptr);
+    if (y200 <= 0.0f) {
+        return {0.0f, 0.0f};
+    }
+    const float scale = (y200 - y100) * 0.01f;
+    return {scale, y100 - scale * 100.0f};
 }
 
 AlchemyRulesParams ReadRulesParams(wh::rpgmodule::C_Soul* soul)
@@ -189,10 +143,9 @@ AlchemyRulesParams ReadRulesParams(wh::rpgmodule::C_Soul* soul)
     }
 
     if (soul) {
-        p.apqBonus = soul->GetPerkStatModifier(wh::rpgmodule::E_PerkStat::apq, 1.0f) - 1.0f;
+        p.apqMod = ReadPerkStatAffine(soul, wh::rpgmodule::E_PerkStat::apq);
+        p.alaMod = ReadPerkStatAffine(soul, wh::rpgmodule::E_PerkStat::ala);
         p.bapBonus = soul->GetDerivedStat(wh::rpgmodule::E_DerivedStat::Bap);
-        p.extraYieldFromPerks = static_cast<int>(
-            std::lround(soul->GetPerkStatModifier(wh::rpgmodule::E_PerkStat::ala, 1.0f) - 1.0f));
         // soul_ability_id 30 (0x1E) = Bundle Alchemist; soul_ability_id 63 = Secret of secrets
         if (defs && soul->HasAbility(0x1E)) {
             p.bundleAlchemistBonus = defs->BundleAlchemistPerkAdd.Value().asInt;
@@ -205,19 +158,22 @@ AlchemyRulesParams ReadRulesParams(wh::rpgmodule::C_Soul* soul)
 }
 
 ContainerHerbCounts ReadContainerHerbCounts(
-    const std::unordered_map<CryGUID, InventoryItemCounts>& counts,
+    const std::unordered_map<CryGUID, ContainerHerbCounts>& counts,
     const CryGUID& freshGuid,
     const CryGUID& driedGuid,
     bool hasDriedVariant)
 {
     ContainerHerbCounts out;
     if (auto it = counts.find(freshGuid); it != counts.end()) {
-        out.fresh = it->second.fresh;
-        out.decayed = it->second.decayed;
+        out.fresh += it->second.fresh;
+        out.dried += it->second.dried;
+        out.decayed += it->second.decayed;
     }
-    if (hasDriedVariant) {
+    if (hasDriedVariant && driedGuid != freshGuid) {
         if (auto it = counts.find(driedGuid); it != counts.end()) {
-            out.dried = it->second.Total();
+            out.fresh += it->second.fresh;
+            out.dried += it->second.dried;
+            out.decayed += it->second.decayed;
         }
     }
     return out;
@@ -246,9 +202,9 @@ RecipeView BuildRecipeView(
     const wh::playermodule::C_AlchemyRecipe& raw,
     wh::rpgmodule::C_Soul* soul,
     wh::rpgmodule::I_RPGMinigames* minigames,
-    const std::unordered_map<CryGUID, InventoryItemCounts>& invCounts,
-    const std::unordered_map<CryGUID, InventoryItemCounts>& horseCounts,
-    const std::unordered_map<CryGUID, InventoryItemCounts>& stashCounts)
+    const std::unordered_map<CryGUID, ContainerHerbCounts>& invCounts,
+    const std::unordered_map<CryGUID, ContainerHerbCounts>& horseCounts,
+    const std::unordered_map<CryGUID, ContainerHerbCounts>& stashCounts)
 {
     RecipeView rv;
     rv.recipeId = raw.m_recipeId;
@@ -261,11 +217,13 @@ RecipeView BuildRecipeView(
     rv.baseXP = raw.m_baseQualityRewardXP;
     rv.learned = (minigames && soul) ? minigames->IsRecipeLearned(soul, raw.m_recipeId) : false;
 
+    auto* itemDb = wh::entitymodule::C_ItemDatabase::GetInstance();
     std::unordered_map<CryGUID, size_t> ingIndexByGuid;
     for (const auto& ing : raw.m_ingredients) {
+        auto* classDef = itemDb ? itemDb->FindClassByGuid(ing.m_ingredientItemId) : nullptr;
         // Mirrors WHGame 0x18175A4BC: AlchemyBase liquids (water/wine/oil/spiritus) are always
         // supplied by the bench and never counted against or deducted from inventory.
-        if (IsAlchemyBaseItem(ing.m_ingredientItemId))
+        if (classDef && classDef->IsType(wh::entitymodule::E_ItemType::AlchemyBase))
             continue;
 
         const int qty = (std::max)(static_cast<int>(ing.m_quantity), 1);
@@ -273,8 +231,16 @@ RecipeView BuildRecipeView(
         if (inserted) {
             IngredientView iv;
             iv.freshGuid = ing.m_ingredientItemId;
-            iv.driedGuid = FindDriedVariant(ing.m_ingredientItemId);
-            iv.hasDriedVariant = (iv.driedGuid != CryGUID{});
+            if (classDef && classDef->IsType(wh::entitymodule::E_ItemType::Herb)) {
+                auto* herbCls = classDef->GetAsHerbItemClass();
+                // Matches WHGame 0x6C4184: zero-decay herbs (e.g. ginger, elderberry) ALWAYS score as dried.
+                if (!herbCls || herbCls->m_decayTime <= 0.0f) {
+                    iv.isZeroDecayHerb = true;
+                } else {
+                    iv.driedGuid = herbCls->m_driedItemId;
+                    iv.hasDriedVariant = (iv.driedGuid != CryGUID{});
+                }
+            }
             iv.name = GetItemDisplayName(ing.m_ingredientItemId);
             iv.requiredQty = qty;
 
@@ -440,6 +406,24 @@ wh::entitymodule::C_Inventory* QueryPlayerStashInventory(
 
 } // namespace
 
+HerbBucket ClassifyItemHerbBucket(
+    const wh::entitymodule::C_Item* item,
+    wh::entitymodule::S_ItemClass* cls)
+{
+    // Matches WHGame.dll 0x6C4184:
+    // - Non-herb ingredients always score as fresh (1.0f).
+    // - Herb items with m_decayTime <= 0.0f (dried herbs, ginger, elderberry) ALWAYS score as dried (0.3f).
+    // - Decayable herbs (m_decayTime > 0.0f) score as decayed (0.01f) when m_health < 0.5f, else fresh (1.0f).
+    if (!item || !cls || !cls->IsType(wh::entitymodule::E_ItemType::Herb))
+        return HerbBucket::FreshOnly;
+
+    auto* herbCls = cls->GetAsHerbItemClass();
+    if (!herbCls || herbCls->m_decayTime <= 0.0f)
+        return HerbBucket::DriedOnly;
+
+    return (item->GetCondition() < 0.5f) ? HerbBucket::DecayedOnly : HerbBucket::FreshOnly;
+}
+
 std::string FormatGuidString(const CryGUID& guid)
 {
     struct WinGuidLayout {
@@ -497,7 +481,7 @@ StorageInventories ResolveInventoriesOnMainThread()
 
 void UpdateOnMainThread(bool force)
 {
-    const uint64_t now = NowMs();
+    const uint64_t now = GetTickCount64();
     const bool requested = g_refreshRequested.exchange(false, std::memory_order_acq_rel);
 
     if (!force && !requested) {
@@ -551,21 +535,23 @@ AlchemySnapshot GetSnapshotCopy()
     return g_snapshot;
 }
 
-bool TryBuildLiveRecipeAndRules(uint32_t recipeId, RecipeView& outRecipe, AlchemyRulesParams& outRules)
+bool TryBuildLiveRecipeAndRules(
+    uint32_t recipeId,
+    const StorageInventories& invs,
+    RecipeView& outRecipe,
+    AlchemyRulesParams& outRules,
+    bool includeStorage)
 {
     auto* raw = wh::playermodule::C_AlchemyRecipeDatabase::GetRecipeById(recipeId);
-    if (!raw)
-        return false;
-
-    const StorageInventories invs = ResolveInventoriesOnMainThread();
-    if (!invs.player || !invs.soul)
+    if (!raw || !invs.player || !invs.soul)
         return false;
 
     auto* rpg = wh::rpgmodule::C_RPGModule::GetInstance();
     auto* minigames = rpg ? static_cast<wh::rpgmodule::I_RPGMinigames*>(rpg->m_pMinigames) : nullptr;
     const auto invCounts = BuildInventoryCounts(invs.player);
-    const auto horseCounts = BuildInventoryCounts(invs.horse);
-    const auto stashCounts = BuildInventoryCounts(invs.stash);
+    const std::unordered_map<CryGUID, ContainerHerbCounts> emptyCounts;
+    const auto horseCounts = includeStorage ? BuildInventoryCounts(invs.horse) : emptyCounts;
+    const auto stashCounts = includeStorage ? BuildInventoryCounts(invs.stash) : emptyCounts;
 
     outRules = ReadRulesParams(invs.soul);
     outRecipe = BuildRecipeView(*raw, invs.soul, minigames, invCounts, horseCounts, stashCounts);

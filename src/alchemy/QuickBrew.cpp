@@ -2,11 +2,12 @@
 
 #include <spdlog/spdlog.h>
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <map>
 #include <mutex>
-#include <queue>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -50,8 +51,10 @@ struct RestockRequest {
 };
 
 std::mutex g_queueMutex;
-std::queue<BrewRequest> g_brewQueue;
-std::queue<RestockRequest> g_restockQueue;
+std::optional<BrewRequest> g_pendingBrew;
+std::optional<RestockRequest> g_pendingRestock;
+std::atomic<bool> g_brewInProgress{false};
+std::atomic<bool> g_restockInProgress{false};
 
 void ShowCenterToast(const std::string& text)
 {
@@ -76,14 +79,9 @@ void ShowCenterToast(const std::string& text)
     root->Invoke("fc_showInfoText", args, 4, nullptr);
 }
 
-bool MatchesHerbBucket(float cond, HerbBucket bucket)
+bool MatchesHerbBucket(HerbBucket itemBucket, HerbBucket filter)
 {
-    switch (bucket) {
-    case HerbBucket::FreshOnly:   return cond >= 0.5f;
-    case HerbBucket::DecayedOnly: return cond < 0.5f;
-    case HerbBucket::Any:
-    default:                      return true;
-    }
+    return filter == HerbBucket::Any || itemBucket == filter;
 }
 
 template <typename Fn>
@@ -103,14 +101,12 @@ void ForEachMatchingItem(
         if (!cls || cls->m_guid != classGuid)
             continue;
 
-        // Matches WHGame 0x6C4184: only Herb items (E_ItemType::Herb = 0xA) use condition;
-        // non-herb items always have quality 1.0f.
+        if (!MatchesHerbBucket(RecipeService::ClassifyItemHerbBucket(item, cls), bucket))
+            continue;
+
         const float cond = cls->IsType(wh::entitymodule::E_ItemType::Herb)
             ? item->GetCondition()
             : 1.0f;
-        if (!MatchesHerbBucket(cond, bucket))
-            continue;
-
         fn(item, cond);
     }
 }
@@ -255,6 +251,12 @@ void ExecuteBrew(const BrewRequest& req)
         return;
     }
 
+    if (session && session->m_director.IsSlotOccupied(wh::playermodule::E_AlchemyDirectorSlot::Verb)) {
+        spdlog::info("ExecuteBrew aborted: bench verb animation is active");
+        ShowCenterToast("请等待当前动作完成");
+        return;
+    }
+
     wh::entitymodule::C_Actor* actor = session ? session->m_pPlayerActor : nullptr;
     if (!actor) {
         if (auto* fw = CCryAction::GetInstance()) {
@@ -275,7 +277,8 @@ void ExecuteBrew(const BrewRequest& req)
 
     RecipeView recipe;
     AlchemyRulesParams rules;
-    if (!RecipeService::TryBuildLiveRecipeAndRules(req.recipeId, recipe, rules)) {
+    const RecipeService::StorageInventories bagOnly{inventory, nullptr, nullptr, soul};
+    if (!RecipeService::TryBuildLiveRecipeAndRules(req.recipeId, bagOnly, recipe, rules, false)) {
         spdlog::warn("ExecuteBrew aborted: TryBuildLiveRecipeAndRules failed for {}", req.recipeId);
         return;
     }
@@ -360,7 +363,7 @@ void ExecuteBrew(const BrewRequest& req)
         totalGrantedBottles += grantedCount;
     }
 
-    if (!minigames->IsRecipeLearned(soul, recipe.recipeId)) {
+    if (totalGrantedBottles > 0 && !minigames->IsRecipeLearned(soul, recipe.recipeId)) {
         minigames->MarkRecipeLearned(soul, recipe.recipeId);
     }
 
@@ -403,9 +406,6 @@ int TransferClassFromInventory(
             break;
 
         const int stackAmt = stack->m_amount;
-        if (stackAmt <= 0)
-            break;
-
         const int take = (std::min)(remaining, stackAmt);
         const uint32_t moveCount = (take >= stackAmt) ? 0u : static_cast<uint32_t>(take);
         wh::entitymodule::C_Item* moved = destInv->MoveItemIn(stack, moveCount, true);
@@ -439,14 +439,19 @@ int TransferIngredientFromInventory(
         moved += TransferClassFromInventory(destInv, srcInv, guid, amount - moved, bucket);
     };
 
-    if (preferFreshFirst || !ing.hasDriedVariant) {
+    const bool hasDried = ing.hasDriedVariant || ing.isZeroDecayHerb;
+    const CryGUID& driedTarget = ing.hasDriedVariant ? ing.driedGuid : ing.freshGuid;
+
+    if (preferFreshFirst) {
         pull(ing.freshGuid, HerbBucket::FreshOnly);
-        if (ing.hasDriedVariant) {
-            pull(ing.driedGuid, HerbBucket::Any);
+        if (hasDried) {
+            pull(driedTarget, HerbBucket::DriedOnly);
         }
         pull(ing.freshGuid, HerbBucket::DecayedOnly);
     } else {
-        pull(ing.driedGuid, HerbBucket::Any);
+        if (hasDried) {
+            pull(driedTarget, HerbBucket::DriedOnly);
+        }
         pull(ing.freshGuid, HerbBucket::FreshOnly);
         pull(ing.freshGuid, HerbBucket::DecayedOnly);
     }
@@ -473,7 +478,7 @@ void ExecuteRestock(const RestockRequest& req)
 
     RecipeView recipe;
     AlchemyRulesParams rules;
-    if (!RecipeService::TryBuildLiveRecipeAndRules(req.recipeId, recipe, rules)) {
+    if (!RecipeService::TryBuildLiveRecipeAndRules(req.recipeId, invs, recipe, rules, true)) {
         spdlog::warn("ExecuteRestock aborted: TryBuildLiveRecipeAndRules failed for {}", req.recipeId);
         return;
     }
@@ -544,43 +549,49 @@ void ExecuteRestock(const RestockRequest& req)
 void QueueBrew(uint32_t recipeId, int count, bool preferFreshFirst)
 {
     std::lock_guard lock(g_queueMutex);
-    g_brewQueue.push({recipeId, count, preferFreshFirst});
+    if (g_pendingBrew.has_value() || g_brewInProgress.load(std::memory_order_acquire))
+        return;
+    g_pendingBrew = BrewRequest{recipeId, count, preferFreshFirst};
 }
 
 void QueueRestockIngredient(uint32_t recipeId, const CryGUID& freshGuid, int targetBatches, bool preferFreshFirst)
 {
     std::lock_guard lock(g_queueMutex);
-    g_restockQueue.push({recipeId, freshGuid, targetBatches, preferFreshFirst});
+    if (g_pendingRestock.has_value() || g_restockInProgress.load(std::memory_order_acquire))
+        return;
+    g_pendingRestock = RestockRequest{recipeId, freshGuid, targetBatches, preferFreshFirst};
 }
 
 void QueueRestockRecipe(uint32_t recipeId, int targetBatches, bool preferFreshFirst)
 {
     std::lock_guard lock(g_queueMutex);
-    g_restockQueue.push({recipeId, CryGUID{}, targetBatches, preferFreshFirst});
+    if (g_pendingRestock.has_value() || g_restockInProgress.load(std::memory_order_acquire))
+        return;
+    g_pendingRestock = RestockRequest{recipeId, CryGUID{}, targetBatches, preferFreshFirst};
 }
 
 void ProcessOnMainThread()
 {
-    std::queue<RestockRequest> localRestocks;
-    std::queue<BrewRequest> localBrews;
+    std::optional<RestockRequest> localRestock;
+    std::optional<BrewRequest> localBrew;
     {
         std::lock_guard lock(g_queueMutex);
-        if (g_restockQueue.empty() && g_brewQueue.empty())
+        if (!g_pendingRestock.has_value() && !g_pendingBrew.has_value())
             return;
-        localRestocks.swap(g_restockQueue);
-        localBrews.swap(g_brewQueue);
+        localRestock.swap(g_pendingRestock);
+        localBrew.swap(g_pendingBrew);
     }
 
-    while (!localRestocks.empty()) {
-        RestockRequest req = localRestocks.front();
-        localRestocks.pop();
-        ExecuteRestock(req);
+    if (localRestock.has_value()) {
+        g_restockInProgress.store(true, std::memory_order_release);
+        ExecuteRestock(*localRestock);
+        g_restockInProgress.store(false, std::memory_order_release);
     }
 
-    while (!localBrews.empty()) {
-        BrewRequest req = localBrews.front();
-        localBrews.pop();
-        ExecuteBrew(req);
+    if (localBrew.has_value()) {
+        g_brewInProgress.store(true, std::memory_order_release);
+        ExecuteBrew(*localBrew);
+        g_brewInProgress.store(false, std::memory_order_release);
     }
 }
 

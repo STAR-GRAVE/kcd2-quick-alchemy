@@ -15,7 +15,8 @@ namespace QuickAlchemy {
 enum class HerbBucket : uint8_t {
     Any = 0,
     FreshOnly = 1,
-    DecayedOnly = 2,
+    DriedOnly = 2,
+    DecayedOnly = 3,
 };
 
 struct ContainerHerbCounts {
@@ -35,6 +36,7 @@ struct IngredientView {
     int decayedCount = 0;
     int driedCount = 0;
     bool hasDriedVariant = false;
+    bool isZeroDecayHerb = false;
     ContainerHerbCounts horse;
     ContainerHerbCounts stash;
 
@@ -72,6 +74,16 @@ struct RecipeView {
     int maxCraftableWithStorage = 0;
 };
 
+struct PerkStatAffine {
+    float scale = 1.0f;
+    float add = 0.0f;
+
+    float Eval(float seed) const
+    {
+        return (std::max)(0.0f, scale * seed + add);
+    }
+};
+
 struct AlchemyRulesParams {
     float dryHerbQuality = 0.3f;
     float freshHerbQuality = 1.0f;
@@ -81,10 +93,10 @@ struct AlchemyRulesParams {
     float secondQualityThresh = 0.7f;
     float xpMultSecond = 1.35f;
     float xpMultThird = 2.0f;
-    float apqBonus = 0.0f;
+    PerkStatAffine apqMod{};
+    PerkStatAffine alaMod{};
     float bapBonus = 0.0f;
     int bundleAlchemistBonus = 0;
-    int extraYieldFromPerks = 0;
     bool hasSecretOfSecrets = false;
     int alchemySkillPercent = 0;
 };
@@ -184,7 +196,7 @@ inline BrewPlanPreview ComputeVanillaBrewPlan(
             int takeDried = 0;
             int takeDecayed = 0;
 
-            if (preferFreshFirst || !recipe.ingredients[i].hasDriedVariant) {
+            if (preferFreshFirst) {
                 takeFresh = (std::min)(need, remFresh[i]);
                 int remNeed = need - takeFresh;
                 takeDried = (std::min)(remNeed, remDried[i]);
@@ -217,7 +229,7 @@ inline BrewPlanPreview ComputeVanillaBrewPlan(
         const float avgHerbQ = (totalUnits > 0) ? (qualitySum / static_cast<float>(totalUnits)) : 1.0f;
         const float wRes = rules.resourcesQualityWeight;
         const float baseScore = (1.0f - wRes) + wRes * avgHerbQ;
-        const float coef = std::clamp(baseScore + rules.apqBonus + rules.bapBonus, 0.0f, 1.0f);
+        const float coef = std::clamp(rules.apqMod.Eval(baseScore) + rules.bapBonus, 0.0f, 1.0f);
 
         // Matches WHGame.dll SelectProductByQuality (0x2E14BE0)
         const int prodCount = static_cast<int>(recipe.products.size());
@@ -237,7 +249,9 @@ inline BrewPlanPreview ComputeVanillaBrewPlan(
 
         const ProductTierView* prod = &recipe.products[static_cast<size_t>(idx)];
 
-        const int bottles = (std::max)(1, prod->maxYield + rules.bundleAlchemistBonus + rules.extraYieldFromPerks);
+        // Matches WHGame.dll yield calculation (0x1FD44DE): floorf(GetPerkStatModifier(ala, maxYield + bundleAdd))
+        const float baseYield = static_cast<float>(prod->maxYield + rules.bundleAlchemistBonus);
+        const int bottles = (std::max)(1, static_cast<int>(std::floor(rules.alaMod.Eval(baseYield))));
         // Matches WHGame.dll XP multiplier (0x2CEEB58) + vanilla step bonus XP (fixed25_7)
         const int effectiveQuality = rules.hasSecretOfSecrets ? (std::max)(1, prod->quality - 1) : prod->quality;
         const float xpMult = (effectiveQuality >= 3) ? rules.xpMultThird
@@ -271,8 +285,11 @@ inline BrewPlanPreview ComputeVanillaBrewPlan(
         if (usedDecayed[i] > 0) {
             plan.classConsumptions.push_back({recipe.ingredients[i].freshGuid, usedDecayed[i], HerbBucket::DecayedOnly});
         }
-        if (usedDried[i] > 0 && recipe.ingredients[i].hasDriedVariant) {
-            plan.classConsumptions.push_back({recipe.ingredients[i].driedGuid, usedDried[i], HerbBucket::Any});
+        if (usedDried[i] > 0) {
+            const CryGUID& driedTarget = recipe.ingredients[i].hasDriedVariant
+                ? recipe.ingredients[i].driedGuid
+                : recipe.ingredients[i].freshGuid;
+            plan.classConsumptions.push_back({driedTarget, usedDried[i], HerbBucket::DriedOnly});
         }
     }
 
