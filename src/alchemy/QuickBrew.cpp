@@ -86,34 +86,60 @@ bool MatchesHerbBucket(float cond, HerbBucket bucket)
     }
 }
 
-wh::entitymodule::C_Item* FindBestMatchingStack(
+template <typename Fn>
+void ForEachMatchingItem(
     wh::entitymodule::C_Inventory* inventory,
     const CryGUID& classGuid,
-    HerbBucket bucket = HerbBucket::Any)
+    HerbBucket bucket,
+    Fn&& fn)
 {
     if (!inventory)
-        return nullptr;
+        return;
 
-    wh::entitymodule::C_Item* best = nullptr;
-    float bestCond = -1.0f;
     for (wh::entitymodule::C_Item* item : inventory->m_items) {
-        if (!item || item->m_amount <= 0)
-            continue;
-        if ((item->m_flags & 2u) != 0)
+        if (!item || item->m_amount <= 0 || (item->m_flags & 2u) != 0)
             continue;
         auto* cls = item->GetClassData();
         if (!cls || cls->m_guid != classGuid)
             continue;
 
-        const float cond = item->GetCondition();
+        // Matches WHGame 0x6C4184: only Herb items (E_ItemType::Herb = 0xA) use condition;
+        // non-herb items always have quality 1.0f.
+        const float cond = cls->IsType(wh::entitymodule::E_ItemType::Herb)
+            ? item->GetCondition()
+            : 1.0f;
         if (!MatchesHerbBucket(cond, bucket))
             continue;
 
+        fn(item, cond);
+    }
+}
+
+int CountMatchingInInventory(
+    wh::entitymodule::C_Inventory* inventory,
+    const CryGUID& classGuid,
+    HerbBucket bucket)
+{
+    int total = 0;
+    ForEachMatchingItem(inventory, classGuid, bucket, [&](wh::entitymodule::C_Item* item, float) {
+        total += item->m_amount;
+    });
+    return total;
+}
+
+wh::entitymodule::C_Item* FindBestMatchingStack(
+    wh::entitymodule::C_Inventory* inventory,
+    const CryGUID& classGuid,
+    HerbBucket bucket = HerbBucket::Any)
+{
+    wh::entitymodule::C_Item* best = nullptr;
+    float bestCond = -1.0f;
+    ForEachMatchingItem(inventory, classGuid, bucket, [&](wh::entitymodule::C_Item* item, float cond) {
         if (!best || cond > bestCond) {
             best = item;
             bestCond = cond;
         }
-    }
+    });
     return best;
 }
 
@@ -147,15 +173,13 @@ bool DeductFromInventory(
     return true;
 }
 
-void SyncAlchemyBenchSlots(
-    wh::playermodule::C_Alchemy* session,
-    wh::entitymodule::C_Inventory* inventory)
+std::vector<CryGUID> CollectSlottedKeys(wh::playermodule::C_Alchemy* session)
 {
-    if (!session || !inventory)
-        return;
+    std::vector<CryGUID> slottedKeys;
+    if (!session)
+        return slottedKeys;
 
     const auto& bs = session->m_brewState;
-    std::vector<CryGUID> slottedKeys;
     slottedKeys.reserve(6);
 
     auto collectKey = [&](const CryGUID& key) {
@@ -172,25 +196,52 @@ void SyncAlchemyBenchSlots(
     for (const CryGUID& key : bs.m_specialSlotKey) {
         collectKey(key);
     }
+    return slottedKeys;
+}
 
-    if (slottedKeys.empty())
+void RestockSlottedKeys(
+    wh::playermodule::C_Alchemy* session,
+    wh::entitymodule::C_Inventory* inventory,
+    const std::vector<CryGUID>& slottedKeys)
+{
+    if (!session || !inventory || slottedKeys.empty())
         return;
 
-    std::vector<wh::framework::WUID> restockWuids;
-    restockWuids.reserve(slottedKeys.size());
+    if (session->m_director.IsSlotOccupied(wh::playermodule::E_AlchemyDirectorSlot::Verb)) {
+        spdlog::info("RestockSlottedKeys skipped: bench verb animation is active");
+        return;
+    }
+
+    size_t restocked = 0;
     for (const CryGUID& key : slottedKeys) {
         if (auto* item = FindBestMatchingStack(inventory, key)) {
-            restockWuids.push_back(item->m_wuid);
+            session->ApplyIngredient(item->m_wuid);
+            ++restocked;
         }
     }
 
-    session->ClearIngredientSlots();
-    for (const auto& wuid : restockWuids) {
-        session->ApplyIngredient(wuid);
+    spdlog::info("RestockSlottedKeys: {} slotted key(s) -> restocked {} live stack(s)",
+                 slottedKeys.size(), restocked);
+}
+
+void SyncAlchemyBenchSlots(
+    wh::playermodule::C_Alchemy* session,
+    wh::entitymodule::C_Inventory* inventory)
+{
+    if (!session || !inventory)
+        return;
+
+    if (session->m_director.IsSlotOccupied(wh::playermodule::E_AlchemyDirectorSlot::Verb)) {
+        spdlog::info("SyncAlchemyBenchSlots skipped: bench verb animation is active");
+        return;
     }
 
-    spdlog::info("SyncAlchemyBenchSlots: {} slotted key(s) -> restocked {} live stack(s)",
-                 slottedKeys.size(), restockWuids.size());
+    const std::vector<CryGUID> slottedKeys = CollectSlottedKeys(session);
+    if (slottedKeys.empty())
+        return;
+
+    session->ClearIngredientSlots();
+    RestockSlottedKeys(session, inventory, slottedKeys);
 }
 
 void ExecuteBrew(const BrewRequest& req)
@@ -236,13 +287,33 @@ void ExecuteBrew(const BrewRequest& req)
         return;
     }
 
+    // Verify all required stacks exist in sufficient quantity BEFORE mutating inventory or bench slots.
+    for (const auto& cost : plan.classConsumptions) {
+        const int have = CountMatchingInInventory(inventory, cost.classGuid, cost.bucket);
+        if (have < cost.count) {
+            spdlog::warn("ExecuteBrew pre-check failed for {} (need={}, have={}, bucket={})",
+                         RecipeService::FormatGuidString(cost.classGuid), cost.count, have, static_cast<int>(cost.bucket));
+            ShowCenterToast("材料不足，无法炼制");
+            RecipeService::RequestRefresh();
+            return;
+        }
+    }
+
+    // Clear bench ingredient slots BEFORE deducting items so m_specialSlotKey[i] is cleared
+    // while the slotted special C_Item still exists in C_ItemManager.
+    std::vector<CryGUID> slottedKeys;
+    if (session) {
+        slottedKeys = CollectSlottedKeys(session);
+        if (!slottedKeys.empty()) {
+            session->ClearIngredientSlots();
+        }
+    }
+
     for (const auto& cost : plan.classConsumptions) {
         if (!DeductFromInventory(inventory, cost.classGuid, cost.count, cost.bucket)) {
             spdlog::error("ExecuteBrew failed deducting ingredient {} x{} (bucket={})",
                           RecipeService::FormatGuidString(cost.classGuid), cost.count, static_cast<int>(cost.bucket));
-            if (session) {
-                SyncAlchemyBenchSlots(session, inventory);
-            }
+            RestockSlottedKeys(session, inventory, slottedKeys);
             ShowCenterToast("扣除草药失败，已中止");
             RecipeService::RequestRefresh();
             return;
@@ -261,7 +332,7 @@ void ExecuteBrew(const BrewRequest& req)
         desc.completedSteps = totalSteps;
         desc.totalSteps = totalSteps;
         desc.baseXPFixed = baseXPFixed;
-        desc.bonusXPFixed = 0;
+        desc.bonusXPFixed = recipe.stepBonusXPFixed;
         desc.productQuality = batch.qualityTier;
         desc.productMaxYield = batch.maxYield;
         desc.productItemId = batch.productId;
@@ -277,10 +348,12 @@ void ExecuteBrew(const BrewRequest& req)
         }
 
         int tier = batch.qualityTier;
-        for (const auto& p : recipe.products) {
-            if (p.itemId == grantedId) {
-                tier = p.quality;
-                break;
+        if (grantedId != CryGUID{} && grantedId != batch.productId) {
+            for (const auto& p : recipe.products) {
+                if (p.itemId == grantedId) {
+                    tier = p.quality;
+                    break;
+                }
             }
         }
         grantedByTier[tier] += grantedCount;
@@ -291,9 +364,7 @@ void ExecuteBrew(const BrewRequest& req)
         minigames->MarkRecipeLearned(soul, recipe.recipeId);
     }
 
-    if (session) {
-        SyncAlchemyBenchSlots(session, inventory);
-    }
+    RestockSlottedKeys(session, inventory, slottedKeys);
 
     spdlog::info("ExecuteBrew done (native GrantAlchemyReward): recipe={} ({}), batches={}, grantedBottles={}",
                  recipe.name, recipe.recipeId, plan.actualBatches, totalGrantedBottles);
@@ -394,7 +465,7 @@ void ExecuteRestock(const RestockRequest& req)
         return;
     }
 
-    const RecipeService::StorageInventories invs = RecipeService::ResolveInventoriesOnMainThread(true);
+    const RecipeService::StorageInventories invs = RecipeService::ResolveInventoriesOnMainThread();
     if (!invs.player) {
         spdlog::warn("ExecuteRestock aborted: player inventory unavailable");
         return;

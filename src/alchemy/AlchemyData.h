@@ -63,6 +63,7 @@ struct RecipeView {
     std::string name;
     std::string usage;
     int baseXP = 0;
+    int32_t stepBonusXPFixed = 0;
     bool learned = false;
     std::vector<IngredientView> ingredients;
     std::vector<ProductTierView> products;
@@ -143,20 +144,6 @@ inline const char* QualityLabelCN(int quality)
     }
 }
 
-inline const ProductTierView* FindProductForTier(const RecipeView& recipe, int targetTier)
-{
-    const ProductTierView* bestFallback = nullptr;
-    for (const auto& p : recipe.products) {
-        if (p.quality == targetTier)
-            return &p;
-        if (p.quality <= targetTier && (!bestFallback || p.quality > bestFallback->quality))
-            bestFallback = &p;
-    }
-    if (bestFallback)
-        return bestFallback;
-    return recipe.products.empty() ? nullptr : &recipe.products.front();
-}
-
 inline BrewPlanPreview ComputeVanillaBrewPlan(
     const RecipeView& recipe,
     const AlchemyRulesParams& rules,
@@ -232,18 +219,31 @@ inline BrewPlanPreview ComputeVanillaBrewPlan(
         const float baseScore = (1.0f - wRes) + wRes * avgHerbQ;
         const float coef = std::clamp(baseScore + rules.apqBonus + rules.bapBonus, 0.0f, 1.0f);
 
-        int tier = 1;
-        if (coef >= rules.firstQualityThresh) {
-            tier = rules.hasSecretOfSecrets ? 4 : 3;
-        } else if (coef >= rules.secondQualityThresh) {
-            tier = 2;
+        // Matches WHGame.dll SelectProductByQuality (0x2E14BE0)
+        const int prodCount = static_cast<int>(recipe.products.size());
+        int idx = 0;
+        if (prodCount == 4) {
+            idx = (coef >= rules.firstQualityThresh) ? 2
+                : (coef >= rules.secondQualityThresh ? 1 : 0);
+        } else if (prodCount > 1) {
+            idx = std::clamp<int>(
+                static_cast<int>(std::lround(coef * static_cast<float>(prodCount - 2))),
+                0,
+                prodCount - 2);
+        }
+        if (rules.hasSecretOfSecrets && prodCount > 1) {
+            idx = (std::min)(idx + 1, prodCount - 1);
         }
 
-        const ProductTierView* prod = FindProductForTier(recipe, tier);
+        const ProductTierView* prod = &recipe.products[static_cast<size_t>(idx)];
 
         const int bottles = (std::max)(1, prod->maxYield + rules.bundleAlchemistBonus + rules.extraYieldFromPerks);
-        const float xpMult = (tier >= 3) ? rules.xpMultThird : (tier == 2 ? rules.xpMultSecond : 1.0f);
-        const float batchXP = static_cast<float>((std::max)(recipe.baseXP, 0)) * xpMult;
+        // Matches WHGame.dll XP multiplier (0x2CEEB58) + vanilla step bonus XP (fixed25_7)
+        const int effectiveQuality = rules.hasSecretOfSecrets ? (std::max)(1, prod->quality - 1) : prod->quality;
+        const float xpMult = (effectiveQuality >= 3) ? rules.xpMultThird
+                           : (effectiveQuality == 2 ? rules.xpMultSecond : 1.0f);
+        const float stepBonusXP = static_cast<float>((std::max)(recipe.stepBonusXPFixed, 0)) / 128.0f;
+        const float batchXP = static_cast<float>((std::max)(recipe.baseXP, 0)) * xpMult + stepBonusXP;
 
         plan.batches.push_back({prod->quality, prod->maxYield, prod->itemId, prod->name});
 

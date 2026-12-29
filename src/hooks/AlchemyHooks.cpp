@@ -6,6 +6,7 @@
 #include <cstdint>
 
 #include "REL.h"
+#include "crysystem/CCryAction.h"
 #include "playermodule/C_Alchemy.h"
 #include "overlay/Dx12Overlay.h"
 
@@ -24,20 +25,38 @@ AlchemyEndFn g_origAlchemyEnd = nullptr;
 char __fastcall HookedAlchemyStart(wh::playermodule::C_Alchemy* self, uint32_t tableEntityId)
 {
     const char ok = g_origAlchemyStart(self, tableEntityId);
-    spdlog::info("AlchemyStart(self={}, tableEntityId={}) -> {}", static_cast<void*>(self), tableEntityId, static_cast<int>(ok));
-    if (ok) {
-        g_activeSession.store(self, std::memory_order_release);
+    if (!ok || !self) {
+        spdlog::info("AlchemyStart(self={}, tableEntityId={}) -> {}", static_cast<void*>(self), tableEntityId, static_cast<int>(ok));
+        return ok;
     }
+
+    auto* fw = CCryAction::GetInstance();
+    auto* clientActor = fw ? reinterpret_cast<wh::entitymodule::C_Actor*>(fw->GetClientActor()) : nullptr;
+    if (!self->m_pPlayerActor || !clientActor || self->m_pPlayerActor != clientActor) {
+        spdlog::info("AlchemyStart ignored (non-player session): self={}, sessionActor={}, clientActor={}, tableEntityId={}",
+                     static_cast<void*>(self),
+                     static_cast<void*>(self->m_pPlayerActor),
+                     static_cast<void*>(clientActor),
+                     tableEntityId);
+        return ok;
+    }
+
+    spdlog::info("AlchemyStart(player self={}, tableEntityId={}) -> 1", static_cast<void*>(self), tableEntityId);
+    g_activeSession.store(self, std::memory_order_release);
     return ok;
 }
 
 uint64_t __fastcall HookedAlchemyEnd(wh::playermodule::C_Alchemy* self)
 {
-    spdlog::info("AlchemyEnd(self={})", static_cast<void*>(self));
-    wh::playermodule::C_Alchemy* expected = self;
-    if (g_activeSession.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel) ||
-        expected == nullptr) {
-        Overlay::ClosePanel();
+    if (self != nullptr) {
+        wh::playermodule::C_Alchemy* expected = self;
+        if (g_activeSession.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel)) {
+            spdlog::info("AlchemyEnd(player self={}): clearing active session and closing panel", static_cast<void*>(self));
+            Overlay::ClosePanel();
+        } else {
+            spdlog::debug("AlchemyEnd(non-active self={}): ignored (active={})",
+                          static_cast<void*>(self), static_cast<void*>(expected));
+        }
     }
     return g_origAlchemyEnd(self);
 }
@@ -86,6 +105,14 @@ wh::playermodule::C_Alchemy* GetActiveAlchemySession()
 bool IsAtAlchemyBench()
 {
     return g_activeSession.load(std::memory_order_acquire) != nullptr;
+}
+
+void ClearActiveSession()
+{
+    auto* prev = g_activeSession.exchange(nullptr, std::memory_order_acq_rel);
+    if (prev) {
+        spdlog::info("ClearActiveSession: cleared active session {}", static_cast<void*>(prev));
+    }
 }
 
 } // namespace QuickAlchemy::Hooks

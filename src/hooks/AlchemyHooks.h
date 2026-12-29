@@ -10,5 +10,6 @@ bool InstallAlchemyHooks();
 
 wh::playermodule::C_Alchemy* GetActiveAlchemySession();
 bool IsAtAlchemyBench();
+void ClearActiveSession();
 
 } // namespace QuickAlchemy::Hooks

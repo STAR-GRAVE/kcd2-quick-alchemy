@@ -1,22 +1,22 @@
 #include "alchemy/RecipeService.h"
 
+#include <Windows.h>
 #include <spdlog/spdlog.h>
 #include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <chrono>
 #include <climits>
+#include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
 
+#include "REL.h"
 #include "kcd.h"
 #include "crysystem/SSystemGlobalEnvironment.h"
 #include "crysystem/ScriptAnyValue.h"
 #include "Offsets/vtables/IScriptSystem.h"
-#include "entitymodule/C_InventoryManager.h"
 #include "game/S_GameContext.h"
 #include "hooks/AlchemyHooks.h"
 #include "overlay/Dx12Overlay.h"
@@ -31,8 +31,6 @@ std::atomic<bool> g_refreshRequested{true};
 std::atomic<bool> g_resetStorageRequested{false};
 uint64_t g_lastRefreshMs = 0;
 
-wh::framework::WUID g_cachedStashWuid{0};
-uint64_t g_lastStashScanMs = 0;
 bool g_loggedHorseFound = false;
 bool g_loggedStashFound = false;
 
@@ -155,9 +153,10 @@ std::unordered_map<CryGUID, InventoryItemCounts> BuildInventoryCounts(wh::entity
         if (!cls)
             continue;
 
-        const float cond = item->GetCondition();
+        // Matches WHGame 0x6C4184: only Herb items (E_ItemType::Herb = 0xA) can be decayed;
+        // non-herb ingredients always have quality 1.0f.
         auto& bucket = counts[cls->m_guid];
-        if (cond < 0.5f) {
+        if (cls->IsType(wh::entitymodule::E_ItemType::Herb) && item->GetCondition() < 0.5f) {
             bucket.decayed += item->m_amount;
         } else {
             bucket.fresh += item->m_amount;
@@ -190,10 +189,10 @@ AlchemyRulesParams ReadRulesParams(wh::rpgmodule::C_Soul* soul)
     }
 
     if (soul) {
-        p.apqBonus = soul->GetPerkStatModifier(wh::rpgmodule::E_PerkStat::apq);
+        p.apqBonus = soul->GetPerkStatModifier(wh::rpgmodule::E_PerkStat::apq, 1.0f) - 1.0f;
         p.bapBonus = soul->GetDerivedStat(wh::rpgmodule::E_DerivedStat::Bap);
         p.extraYieldFromPerks = static_cast<int>(
-            std::lround(soul->GetPerkStatModifier(wh::rpgmodule::E_PerkStat::ala)));
+            std::lround(soul->GetPerkStatModifier(wh::rpgmodule::E_PerkStat::ala, 1.0f) - 1.0f));
         // soul_ability_id 30 (0x1E) = Bundle Alchemist; soul_ability_id 63 = Secret of secrets
         if (defs && soul->HasAbility(0x1E)) {
             p.bundleAlchemistBonus = defs->BundleAlchemistPerkAdd.Value().asInt;
@@ -222,6 +221,25 @@ ContainerHerbCounts ReadContainerHerbCounts(
         }
     }
     return out;
+}
+
+using GetStepRewardXpFixedFn = int32_t*(__fastcall*)(int32_t* outXpFixed, const wh::playermodule::C_AlchemyRecipeStep* step);
+
+int32_t TryGetStepBonusXpFixedSeh(GetStepRewardXpFixedFn fn, const wh::playermodule::C_AlchemyRecipeStep* step)
+{
+    __try {
+        if (!step || !step->m_pCompiledCondition)
+            return 0;
+        const auto condType = *reinterpret_cast<const int32_t*>(
+            reinterpret_cast<const uint8_t*>(step->m_pCompiledCondition) + 0x10);
+        if (condType != 3)
+            return 0;
+        int32_t xpFixed = 0;
+        fn(&xpFixed, step);
+        return (xpFixed > 0) ? xpFixed : 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
 }
 
 RecipeView BuildRecipeView(
@@ -297,13 +315,21 @@ RecipeView BuildRecipeView(
                   return a.quality < b.quality;
               });
 
+    static REL::Relocation<GetStepRewardXpFixedFn> fnGetStepRewardXpFixed{ REL::ID(376222) };
+    auto* rawStepXpFn = reinterpret_cast<GetStepRewardXpFixedFn>(fnGetStepRewardXpFixed.address());
+
+    int32_t stepBonusXPFixed = 0;
     for (const auto& step : raw.m_steps) {
         if (!step.m_uiText.empty()) {
             std::string text = LocalizeKey(step.m_uiText);
             if (!text.empty())
                 rv.steps.push_back(std::move(text));
         }
+        if (rawStepXpFn) {
+            stepBonusXPFixed += TryGetStepBonusXpFixedSeh(rawStepXpFn, &step);
+        }
     }
+    rv.stepBonusXPFixed = stepBonusXPFixed;
 
     return rv;
 }
@@ -328,40 +354,6 @@ void GetPlayerPointers(wh::entitymodule::C_Inventory*& outInv, wh::rpgmodule::C_
         if (!outInv) outInv = clientActor->GetInventory();
         if (!outSoul) outSoul = clientActor->m_pSoul;
     }
-}
-
-wh::entitymodule::C_Inventory* LookupInventoryWuid(
-    wh::entitymodule::C_InventoryManager* invMgr,
-    wh::framework::WUID wuid)
-{
-    if (!invMgr || wuid.m_value == 0 || wuid.tag() != wh::framework::E_WUIDTag::Inventory)
-        return nullptr;
-    return invMgr->LookupByWUID(wuid);
-}
-
-wh::framework::WUID ParseWuidFromLuaString(const char* text)
-{
-    if (!text || !*text)
-        return wh::framework::WUID{0};
-
-    // Lua tostring(wuid) formats as "userdata: 030000000000067F"
-    for (const char* p = text; *p; ++p) {
-        if (!std::isxdigit(static_cast<unsigned char>(*p)))
-            continue;
-        const char* end = p;
-        while (std::isxdigit(static_cast<unsigned char>(*end)))
-            ++end;
-        if (end - p == 16) {
-            char buf[17];
-            std::memcpy(buf, p, 16);
-            buf[16] = '\0';
-            const uint64_t val = std::strtoull(buf, nullptr, 16);
-            if (val != 0)
-                return wh::framework::WUID{val};
-        }
-        p = end - 1;
-    }
-    return wh::framework::WUID{0};
 }
 
 wh::entitymodule::C_Inventory* QueryHorseInventory(
@@ -402,67 +394,44 @@ wh::entitymodule::C_Inventory* QueryHorseInventory(
     return nullptr;
 }
 
-wh::entitymodule::C_Inventory* QueryPlayerStashInventory(
-    Offsets::IScriptSystem* scriptSys,
-    wh::entitymodule::C_InventoryManager* invMgr,
-    wh::entitymodule::C_Inventory* playerInv,
-    wh::entitymodule::C_Inventory* horseInv,
-    wh::framework::WUID& outStashWuid)
+using GetMasterStashFn = void* (__fastcall*)(void*);
+
+wh::entitymodule::C_Inventory* TryGetMasterStashInventorySeh(
+    wh::game::S_GameContext* ctx,
+    GetMasterStashFn fnGetMasterStash)
 {
-    outStashWuid = wh::framework::WUID{0};
-    if (!scriptSys || !invMgr)
+    __try {
+        if (!ctx || !ctx->m_pEntityModule)
+            return nullptr;
+        void* stashMgr = *reinterpret_cast<void* const*>(
+            reinterpret_cast<const uint8_t*>(ctx->m_pEntityModule) + 0xF0);
+        if (!stashMgr)
+            return nullptr;
+        void* stash = fnGetMasterStash(stashMgr);
+        if (!stash)
+            return nullptr;
+        return *reinterpret_cast<wh::entitymodule::C_Inventory* const*>(
+            reinterpret_cast<const uint8_t*>(stash) + 0xB8);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+wh::entitymodule::C_Inventory* QueryPlayerStashInventory(
+    wh::entitymodule::C_Inventory* playerInv,
+    wh::entitymodule::C_Inventory* horseInv)
+{
+    static REL::Relocation<GetMasterStashFn> fnGetMasterStash{ REL::ID(352177) };
+    auto* rawFn = reinterpret_cast<GetMasterStashFn>(fnGetMasterStash.address());
+    auto* ctx = wh::game::S_GameContext::GetInstance();
+    if (!rawFn || !ctx)
         return nullptr;
 
-    static const char* kStashLua = R"lua(
-_G.__KCD2QA_StashWuidStr = ""
-if player and player.this and player.this.id and System and System.GetEntitiesByClass and EntityModule and EntityModule.GetInventoryOwner and Framework and Framework.IsValidWUID then
-  local playerWuidStr = tostring(player.this.id)
-  local stashes = System.GetEntitiesByClass("Stash")
-  if stashes then
-    local byMaster = {}
-    for _, ent in pairs(stashes) do
-      if ent and ent.stash and ent.stash.GetMasterInventory then
-        local masterInv = ent.stash:GetMasterInventory()
-        if masterInv and Framework.IsValidWUID(masterInv) then
-          local mStr = tostring(masterInv)
-          local rec = byMaster[mStr]
-          if not rec then
-            local oStr = tostring(EntityModule.GetInventoryOwner(masterInv))
-            local isPlayerOrUnowned = (oStr == playerWuidStr) or (string.find(oStr, "0000000000000000", 1, true) ~= nil)
-            rec = { str = mStr, count = 0, eligible = isPlayerOrUnowned }
-            byMaster[mStr] = rec
-          end
-          rec.count = rec.count + 1
-        end
-      end
-    end
-
-    local bestStr = ""
-    local bestCount = 0
-    for _, rec in pairs(byMaster) do
-      if rec.eligible and rec.count > bestCount then
-        bestCount = rec.count
-        bestStr = rec.str
-      end
-    end
-    _G.__KCD2QA_StashWuidStr = bestStr
-  end
-end
-)lua";
-
-    scriptSys->ExecuteBuffer(kStashLua, std::strlen(kStashLua), "KCD2QA_StashInv", nullptr);
-
-    ScriptAnyValue val;
-    if (!scriptSys->GetGlobalAny("__KCD2QA_StashWuidStr", val) || val.type != ANY_TSTRING)
-        return nullptr;
-
-    const wh::framework::WUID wuid = ParseWuidFromLuaString(val.str);
-    if (auto* inv = LookupInventoryWuid(invMgr, wuid); inv && inv != playerInv && inv != horseInv) {
-        outStashWuid = wuid;
+    if (auto* inv = TryGetMasterStashInventorySeh(ctx, rawFn); inv && inv != playerInv && inv != horseInv) {
         if (!g_loggedStashFound) {
             g_loggedStashFound = true;
-            spdlog::info("Resolved player shared stash: wuid=0x{:016X}, items={}",
-                         wuid.m_value, inv->m_items.size());
+            spdlog::info("Resolved player shared stash via C_StashManager: wuid=0x{:016X}, items={}",
+                         inv->m_wuid.m_value, inv->m_items.size());
         }
         return inv;
     }
@@ -503,11 +472,9 @@ void ResetCachedStorage()
     g_resetStorageRequested.store(true, std::memory_order_release);
 }
 
-StorageInventories ResolveInventoriesOnMainThread(bool forceRescanStash)
+StorageInventories ResolveInventoriesOnMainThread()
 {
     if (g_resetStorageRequested.exchange(false, std::memory_order_acq_rel)) {
-        g_cachedStashWuid = wh::framework::WUID{0};
-        g_lastStashScanMs = 0;
         g_loggedHorseFound = false;
         g_loggedStashFound = false;
     }
@@ -515,37 +482,15 @@ StorageInventories ResolveInventoriesOnMainThread(bool forceRescanStash)
     StorageInventories res;
     GetPlayerPointers(res.player, res.soul);
 
-    auto* invMgr = wh::entitymodule::C_InventoryManager::GetInstance();
+    // 1. Horse inventory
     auto* env = SSystemGlobalEnvironment::GetInstance();
     auto* scriptSys = env ? env->pScriptSystem : nullptr;
-    if (!invMgr || !scriptSys)
-        return res;
-
-    // 1. Horse inventory
-    res.horse = QueryHorseInventory(scriptSys, res.player);
-
-    // 2. Player shared stash (cached by WUID; rescans on miss/reset)
-    if (g_cachedStashWuid.m_value != 0) {
-        if (auto* stashInv = LookupInventoryWuid(invMgr, g_cachedStashWuid);
-            stashInv && stashInv != res.player && stashInv != res.horse) {
-            res.stash = stashInv;
-        } else {
-            g_cachedStashWuid = wh::framework::WUID{0};
-            g_loggedStashFound = false;
-        }
+    if (scriptSys) {
+        res.horse = QueryHorseInventory(scriptSys, res.player);
     }
 
-    if (!res.stash) {
-        const uint64_t now = NowMs();
-        if (forceRescanStash || g_lastStashScanMs == 0 || (now - g_lastStashScanMs) >= 3000) {
-            g_lastStashScanMs = now;
-            wh::framework::WUID stashWuid{0};
-            if (auto* stashInv = QueryPlayerStashInventory(scriptSys, invMgr, res.player, res.horse, stashWuid)) {
-                g_cachedStashWuid = stashWuid;
-                res.stash = stashInv;
-            }
-        }
-    }
+    // 2. Player shared master stash (canonical C_StashManager lookup)
+    res.stash = QueryPlayerStashInventory(res.player, res.horse);
 
     return res;
 }
@@ -567,7 +512,7 @@ void UpdateOnMainThread(bool force)
     if (!db)
         return;
 
-    const StorageInventories invs = ResolveInventoriesOnMainThread(force || requested);
+    const StorageInventories invs = ResolveInventoriesOnMainThread();
 
     auto* rpg = wh::rpgmodule::C_RPGModule::GetInstance();
     auto* minigames = rpg ? static_cast<wh::rpgmodule::I_RPGMinigames*>(rpg->m_pMinigames) : nullptr;
@@ -612,7 +557,7 @@ bool TryBuildLiveRecipeAndRules(uint32_t recipeId, RecipeView& outRecipe, Alchem
     if (!raw)
         return false;
 
-    const StorageInventories invs = ResolveInventoriesOnMainThread(false);
+    const StorageInventories invs = ResolveInventoriesOnMainThread();
     if (!invs.player || !invs.soul)
         return false;
 

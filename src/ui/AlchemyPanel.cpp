@@ -94,7 +94,7 @@ void DrawAlchemyPanel(bool* pOpen)
     static int brewCount = 1;
 
     const AlchemySnapshot snap = RecipeService::GetSnapshotCopy();
-    Config& cfg = GetConfig();
+    Config cfg = GetConfigSnapshot();
 
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     const ImVec2 center = vp->GetCenter();
@@ -116,17 +116,21 @@ void DrawAlchemyPanel(bool* pOpen)
         searchBuf[0] = '\0';
     }
 
+    bool filterChanged = false;
     ImGui::SameLine();
     if (ImGui::Checkbox("仅已学会", &cfg.showOnlyLearned)) {
-        SaveConfig();
+        filterChanged = true;
     }
     ImGui::SameLine();
     if (ImGui::Checkbox("仅可炼制", &cfg.showOnlyCraftable)) {
-        SaveConfig();
+        filterChanged = true;
     }
     ImGui::SameLine();
     if (ImGui::Checkbox("优先新鲜草药", &cfg.preferFreshHerbs)) {
-        SaveConfig();
+        filterChanged = true;
+    }
+    if (filterChanged) {
+        UpdateUiFilters(cfg.showOnlyLearned, cfg.showOnlyCraftable, cfg.preferFreshHerbs);
     }
     ImGui::SameLine();
     if (ImGui::Button("刷新")) {

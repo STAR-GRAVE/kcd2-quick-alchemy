@@ -21,6 +21,7 @@
 namespace {
 
 uint64_t g_lastLuaSyncTickMs = 0;
+bool g_benchPromptSynced = false;
 
 std::string WideToAcp(const std::wstring& w)
 {
@@ -120,25 +121,42 @@ void EnsureLocalizationHook()
         return;
 
     auto** vtbl = *reinterpret_cast<void***>(locMgr);
-    auto hookLoc = [](void* target, void* detour, void** orig, const char* name) {
+    auto hookLoc = [](void* target, void* detour, void** orig, const char* name) -> bool {
         const MH_STATUS c = MH_CreateHook(target, detour, orig);
         const MH_STATUS e = (c == MH_OK || c == MH_ERROR_ALREADY_CREATED) ? MH_EnableHook(target) : c;
         spdlog::info("EnsureLocalizationHook({}): target={}, c={}, e={}",
                      name, target, static_cast<int>(c), static_cast<int>(e));
+        return (c == MH_OK || c == MH_ERROR_ALREADY_CREATED) &&
+               (e == MH_OK || e == MH_ERROR_ENABLED);
     };
 
-    hookLoc(vtbl[21], reinterpret_cast<void*>(&HookedLocalizeCryString), reinterpret_cast<void**>(&g_origLocalizeCryString), "CryString");
-    hookLoc(vtbl[22], reinterpret_cast<void*>(&HookedLocalizeString), reinterpret_cast<void**>(&g_origLocalizeString), "String");
-    hookLoc(vtbl[23], reinterpret_cast<void*>(&HookedLocalizeLabel), reinterpret_cast<void**>(&g_origLocalizeLabel), "Label");
+    const bool ok0 = hookLoc(vtbl[21], reinterpret_cast<void*>(&HookedLocalizeCryString), reinterpret_cast<void**>(&g_origLocalizeCryString), "CryString");
+    const bool ok1 = hookLoc(vtbl[22], reinterpret_cast<void*>(&HookedLocalizeString), reinterpret_cast<void**>(&g_origLocalizeString), "String");
+    const bool ok2 = hookLoc(vtbl[23], reinterpret_cast<void*>(&HookedLocalizeLabel), reinterpret_cast<void**>(&g_origLocalizeLabel), "Label");
 
-    s_installed = true;
+    if (ok0 && ok1 && ok2) {
+        s_installed = true;
+    }
 }
 
-void EnsureBenchPromptLuaHook()
+bool IsBenchPromptLuaWrapped(Offsets::IScriptSystem* scriptSys)
+{
+    if (!scriptSys)
+        return false;
+    ScriptAnyValue wrappedVal;
+    bool wrapped = false;
+    return scriptSys->GetGlobalAny("__KCD2QuickAlchemy_Wrapped", wrappedVal) &&
+           wrappedVal.CopyTo(wrapped) && wrapped;
+}
+
+void EnsureBenchPromptLuaHook(bool forceExecute = false)
 {
     auto* env = SSystemGlobalEnvironment::GetInstance();
     auto* scriptSys = env ? env->pScriptSystem : nullptr;
     if (!scriptSys)
+        return;
+
+    if (!forceExecute && g_benchPromptSynced && IsBenchPromptLuaWrapped(scriptSys))
         return;
 
     static const char* kHookLua = R"lua(
@@ -146,6 +164,15 @@ if AlchemyTable and AlchemyTable.GetActions then
   if AlchemyTable.GetActions ~= _G.__KCD2QuickAlchemyWrappedFn then
     local origGetActions = AlchemyTable.GetActions
     AlchemyTable.OnQuickAlchemyHold = function(self, user)
+      if not user or not user.id then
+        return
+      end
+      if self and self.nUserId ~= nil and self.nUserId ~= 0 then
+        return
+      end
+      if Minigame and Minigame.CanUseMinigame and not Minigame.CanUseMinigame(user.id) then
+        return
+      end
       _G.__KCD2QuickAlchemy_PendingOpen = true
     end
     local wrapped = function(self, user, firstFast)
@@ -167,8 +194,8 @@ if AlchemyTable and AlchemyTable.GetActions then
     end
     AlchemyTable.GetActions = wrapped
     _G.__KCD2QuickAlchemyWrappedFn = wrapped
-    _G.__KCD2QuickAlchemy_Wrapped = true
   end
+  _G.__KCD2QuickAlchemy_Wrapped = true
   if System and System.GetEntitiesByClass then
     local ents = System.GetEntitiesByClass("AlchemyTable")
     if ents then
@@ -187,11 +214,10 @@ end
 
     scriptSys->ExecuteBuffer(kHookLua, std::strlen(kHookLua), "KCD2QuickAlchemy_BenchPrompt", nullptr);
 
-    static bool s_loggedWrapped = false;
-    if (!s_loggedWrapped) {
-        ScriptAnyValue wrappedVal;
-        bool wrapped = false;
-        if (scriptSys->GetGlobalAny("__KCD2QuickAlchemy_Wrapped", wrappedVal) && wrappedVal.CopyTo(wrapped) && wrapped) {
+    if (IsBenchPromptLuaWrapped(scriptSys)) {
+        g_benchPromptSynced = true;
+        static bool s_loggedWrapped = false;
+        if (!s_loggedWrapped) {
             s_loggedWrapped = true;
             spdlog::info("AlchemyTable bench prompt wrapper installed");
         }
@@ -219,9 +245,11 @@ void MainTick()
     const uint64_t now = GetTickCount64();
     if (now - g_lastLuaSyncTickMs >= 2000) {
         g_lastLuaSyncTickMs = now;
-        EnsureBenchPromptLuaHook();
+        EnsureLocalizationHook();
+        EnsureBenchPromptLuaHook(false);
     }
     PollBenchPromptOpenRequest();
+    QuickAlchemy::FlushPendingSaveOnMainThread();
     QuickAlchemy::QuickBrew::ProcessOnMainThread();
     QuickAlchemy::RecipeService::UpdateOnMainThread(false);
     KCSE::GetTaskInterface()->AddTask(&MainTick);
@@ -236,7 +264,7 @@ KCSE_PLUGIN_LOAD(kcse)
     InitFileLogger();
     QuickAlchemy::LoadConfig();
 
-    const auto& cfg = QuickAlchemy::GetConfig();
+    const QuickAlchemy::Config cfg = QuickAlchemy::GetConfigSnapshot();
     spdlog::info("Config loaded: ToggleKey={} (VK=0x{:X}), ShowOnlyLearned={}, ShowOnlyCraftable={}, PreferFreshHerbs={}, FontSize={:.1f}",
                  cfg.toggleKeyName, cfg.toggleVirtualKey,
                  cfg.showOnlyLearned, cfg.showOnlyCraftable, cfg.preferFreshHerbs, cfg.fontSize);
@@ -259,18 +287,23 @@ KCSE_PLUGIN_LOAD(kcse)
             const bool overlayOk = QuickAlchemy::Overlay::InstallOverlayHooks();
             spdlog::info("kMessage_DataLoaded: InstallOverlayHooks -> {}", overlayOk);
             EnsureLocalizationHook();
-            EnsureBenchPromptLuaHook();
+            EnsureBenchPromptLuaHook(true);
             QuickAlchemy::RecipeService::ResetCachedStorage();
             QuickAlchemy::RecipeService::RequestRefresh();
             KCSE::GetTaskInterface()->AddTask(&MainTick);
         } else if (msg->type == KCSE::IMessagingInterface::kMessage_LoadGame ||
                    msg->type == KCSE::IMessagingInterface::kMessage_NewGame) {
-            spdlog::info("Game load/new game message ({}): closing panel and refreshing recipes", msg->type);
+            spdlog::info("Game load/new game message ({}): closing panel, clearing active session, and refreshing recipes", msg->type);
             QuickAlchemy::Overlay::ClosePanel();
+            QuickAlchemy::Hooks::ClearActiveSession();
+            g_benchPromptSynced = false;
+            g_lastLuaSyncTickMs = 0;
             if (auto* env = SSystemGlobalEnvironment::GetInstance(); env && env->pScriptSystem) {
                 env->pScriptSystem->SetGlobalAny("__KCD2QuickAlchemy_PendingOpen", ScriptAnyValue(false));
+                env->pScriptSystem->SetGlobalAny("__KCD2QuickAlchemy_Wrapped", ScriptAnyValue(false));
             }
-            EnsureBenchPromptLuaHook();
+            EnsureLocalizationHook();
+            EnsureBenchPromptLuaHook(true);
             QuickAlchemy::RecipeService::ResetCachedStorage();
             QuickAlchemy::RecipeService::RequestRefresh();
         }

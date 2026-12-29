@@ -2,15 +2,20 @@
 
 #include <Windows.h>
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 
 namespace QuickAlchemy {
 
 namespace {
 
+std::mutex g_configMutex;
 Config g_config;
+std::atomic<uint32_t> g_toggleVirtualKey{0x71};
+std::atomic<bool> g_configSaveDirty{false};
 
 std::string Trim(std::string s)
 {
@@ -85,17 +90,55 @@ std::filesystem::path GetPluginDirectory()
     return std::filesystem::path(buf, buf + len).parent_path();
 }
 
+void SaveConfig()
+{
+    const Config snap = GetConfigSnapshot();
+    const auto iniPath = GetPluginDirectory() / L"KCD2QuickAlchemy.ini";
+    std::ofstream out(iniPath, std::ios::trunc);
+    if (!out)
+        return;
+
+    out << "[General]\n";
+    out << "; Hotkey to open/close the Quick Alchemy panel while at an alchemy bench (e.g. F2, F3, Tab, Insert)\n";
+    out << "ToggleKey=" << snap.toggleKeyName << "\n";
+    out << "ShowOnlyLearned=" << (snap.showOnlyLearned ? 1 : 0) << "\n";
+    out << "ShowOnlyCraftable=" << (snap.showOnlyCraftable ? 1 : 0) << "\n";
+    out << "PreferFreshHerbs=" << (snap.preferFreshHerbs ? 1 : 0) << "\n";
+    out << "FontSize=" << static_cast<int>(snap.fontSize) << "\n";
+}
+
 } // namespace
 
-Config& GetConfig()
+Config GetConfigSnapshot()
 {
+    std::lock_guard lock(g_configMutex);
     return g_config;
+}
+
+uint32_t GetToggleVirtualKey()
+{
+    return g_toggleVirtualKey.load(std::memory_order_acquire);
+}
+
+void UpdateUiFilters(bool showOnlyLearned, bool showOnlyCraftable, bool preferFreshHerbs)
+{
+    {
+        std::lock_guard lock(g_configMutex);
+        g_config.showOnlyLearned = showOnlyLearned;
+        g_config.showOnlyCraftable = showOnlyCraftable;
+        g_config.preferFreshHerbs = preferFreshHerbs;
+    }
+    g_configSaveDirty.store(true, std::memory_order_release);
 }
 
 void LoadConfig()
 {
     const auto iniPath = GetPluginDirectory() / L"KCD2QuickAlchemy.ini";
     if (!std::filesystem::exists(iniPath)) {
+        {
+            std::lock_guard lock(g_configMutex);
+            g_toggleVirtualKey.store(g_config.toggleVirtualKey, std::memory_order_release);
+        }
         SaveConfig();
         return;
     }
@@ -103,6 +146,12 @@ void LoadConfig()
     std::ifstream in(iniPath);
     if (!in)
         return;
+
+    Config loaded;
+    {
+        std::lock_guard lock(g_configMutex);
+        loaded = g_config;
+    }
 
     std::string line;
     while (std::getline(in, line)) {
@@ -121,39 +170,36 @@ void LoadConfig()
         const std::string v = Trim(line.substr(eqPos + 1));
 
         if (k == "TOGGLEKEY") {
-            g_config.toggleKeyName = v;
-            g_config.toggleVirtualKey = ParseVirtualKey(v, VK_F2);
+            loaded.toggleKeyName = v;
+            loaded.toggleVirtualKey = ParseVirtualKey(v, VK_F2);
         } else if (k == "SHOWONLYLEARNED") {
-            g_config.showOnlyLearned = (v == "1" || ToUpper(v) == "TRUE");
+            loaded.showOnlyLearned = (v == "1" || ToUpper(v) == "TRUE");
         } else if (k == "SHOWONLYCRAFTABLE") {
-            g_config.showOnlyCraftable = (v == "1" || ToUpper(v) == "TRUE");
+            loaded.showOnlyCraftable = (v == "1" || ToUpper(v) == "TRUE");
         } else if (k == "PREFERFRESHHERBS") {
-            g_config.preferFreshHerbs = (v == "1" || ToUpper(v) == "TRUE");
+            loaded.preferFreshHerbs = (v == "1" || ToUpper(v) == "TRUE");
         } else if (k == "FONTSIZE") {
             try {
                 float fs = std::stof(v);
                 if (fs >= 14.0f && fs <= 36.0f)
-                    g_config.fontSize = fs;
+                    loaded.fontSize = fs;
             } catch (...) {
             }
         }
     }
+
+    {
+        std::lock_guard lock(g_configMutex);
+        g_config = std::move(loaded);
+        g_toggleVirtualKey.store(g_config.toggleVirtualKey, std::memory_order_release);
+    }
 }
 
-void SaveConfig()
+void FlushPendingSaveOnMainThread()
 {
-    const auto iniPath = GetPluginDirectory() / L"KCD2QuickAlchemy.ini";
-    std::ofstream out(iniPath, std::ios::trunc);
-    if (!out)
-        return;
-
-    out << "[General]\n";
-    out << "; Hotkey to open/close the Quick Alchemy panel while at an alchemy bench (e.g. F2, F3, Tab, Insert)\n";
-    out << "ToggleKey=" << g_config.toggleKeyName << "\n";
-    out << "ShowOnlyLearned=" << (g_config.showOnlyLearned ? 1 : 0) << "\n";
-    out << "ShowOnlyCraftable=" << (g_config.showOnlyCraftable ? 1 : 0) << "\n";
-    out << "PreferFreshHerbs=" << (g_config.preferFreshHerbs ? 1 : 0) << "\n";
-    out << "FontSize=" << static_cast<int>(g_config.fontSize) << "\n";
+    if (g_configSaveDirty.exchange(false, std::memory_order_acq_rel)) {
+        SaveConfig();
+    }
 }
 
 } // namespace QuickAlchemy

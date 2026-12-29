@@ -13,8 +13,10 @@ struct Config {
     float fontSize = 20.0f;
 };
 
-Config& GetConfig();
+Config GetConfigSnapshot();
+uint32_t GetToggleVirtualKey();
+void UpdateUiFilters(bool showOnlyLearned, bool showOnlyCraftable, bool preferFreshHerbs);
 void LoadConfig();
-void SaveConfig();
+void FlushPendingSaveOnMainThread();
 
 } // namespace QuickAlchemy

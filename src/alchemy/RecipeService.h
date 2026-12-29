@@ -20,7 +20,7 @@ struct StorageInventories {
 
 void RequestRefresh();
 void ResetCachedStorage();
-StorageInventories ResolveInventoriesOnMainThread(bool forceRescanStash = false);
+StorageInventories ResolveInventoriesOnMainThread();
 void UpdateOnMainThread(bool force = false);
 AlchemySnapshot GetSnapshotCopy();
 bool TryBuildLiveRecipeAndRules(uint32_t recipeId, RecipeView& outRecipe, AlchemyRulesParams& outRules);

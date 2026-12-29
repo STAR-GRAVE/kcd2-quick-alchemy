@@ -41,7 +41,23 @@ std::atomic<uint64_t> g_lastToggleTickMs{0};
 std::mutex g_dxMutex;
 
 std::atomic<HWND> g_hwnd{nullptr};
-WNDPROC g_origWndProc = nullptr;
+std::atomic<WNDPROC> g_origWndProc{nullptr};
+std::atomic<IDXGISwapChain3*> g_capturedSwapChain{nullptr};
+
+constexpr GUID kKcd2ModUploadQueueGuid = {
+    0x8d4f6a12, 0x3b9c, 0x4e71, { 0x9a, 0x2e, 0x5c, 0x0f, 0x1d, 0x8b, 0x7e, 0x43 }
+};
+
+struct QueuedWinMsg {
+    HWND hwnd;
+    UINT msg;
+    WPARAM wParam;
+    LPARAM lParam;
+};
+
+constexpr size_t kMaxQueuedWinMsgs = 512;
+std::mutex g_winMsgMutex;
+std::vector<QueuedWinMsg> g_winMsgQueue;
 
 const UINT g_msgSyncIme = RegisterWindowMessageW(L"KCD2QuickAlchemy_SyncIme");
 std::atomic<bool> g_imeWantVisible{false};
@@ -54,8 +70,9 @@ bool g_imeSessionActive = false;
 bool g_gameHadImeContext = false;
 bool g_imeCurrentlyEnabled = false;
 
-// Main-thread-only pause state (accessed exclusively via KCSE TaskInterface)
+// Main-thread-only pause/input-lock state (accessed exclusively via KCSE TaskInterface)
 bool g_gamePausedByMod = false;
+bool g_inputLockedByMod = false;
 constexpr uint16_t kPauseSourceSlot = 0;
 
 std::atomic<DWORD> g_presentThreadId{0};
@@ -75,6 +92,9 @@ std::vector<ID3D12CommandAllocator*> g_allocators;
 std::vector<ID3D12Resource*> g_renderTargets;
 std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> g_rtvHandles;
 DXGI_FORMAT g_rtvFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+DXGI_FORMAT g_imguiRtvFormat = DXGI_FORMAT_UNKNOWN;
+UINT g_imguiBufferCount = 0;
+bool g_imguiContextCreated = false;
 bool g_imguiInitialized = false;
 bool g_renderTargetsReady = false;
 
@@ -263,7 +283,7 @@ void ApplyImGuiStyleAndFonts()
     style.Colors[ImGuiCol_ButtonHovered] = ImVec4(0.34f, 0.30f, 0.26f, 1.00f);
     style.Colors[ImGuiCol_ButtonActive] = ImVec4(0.42f, 0.36f, 0.30f, 1.00f);
 
-    const float fontSize = GetConfig().fontSize;
+    const float fontSize = GetConfigSnapshot().fontSize;
     wchar_t winDir[MAX_PATH]{};
     GetWindowsDirectoryW(winDir, MAX_PATH);
     std::filesystem::path fontsDir = std::filesystem::path(winDir) / L"Fonts";
@@ -309,18 +329,72 @@ void ApplyGamePauseOnMainThread()
     spdlog::info("Game pause state synced: paused={} (source={})", wantPause, kPauseSourceSlot);
 }
 
-void SyncGameInputLock(bool open)
+void SyncGameInputLock()
 {
     if (auto* kcse = KCSE::GetTaskInterface()) {
-        kcse->AddTask([open]() {
+        kcse->AddTask([]() {
+            const bool openNow = g_panelOpen.load(std::memory_order_acquire);
             ApplyGamePauseOnMainThread();
             auto* env = SSystemGlobalEnvironment::GetInstance();
-            if (env && env->pInput) {
-                env->pInput->EnableEventPosting(!open);
+            if (env && env->pInput && openNow != g_inputLockedByMod) {
+                env->pInput->EnableEventPosting(!openNow);
                 env->pInput->ClearKeyState();
                 env->pInput->ClearAnalogKeyState();
+                g_inputLockedByMod = openNow;
             }
         });
+    }
+}
+
+bool IsImGuiQueuedMessage(UINT msg)
+{
+    switch (msg) {
+    case WM_MOUSEMOVE:
+    case WM_NCMOUSEMOVE:
+    case WM_MOUSELEAVE:
+    case WM_NCMOUSELEAVE:
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK:
+    case WM_LBUTTONUP:
+    case WM_RBUTTONDOWN:
+    case WM_RBUTTONDBLCLK:
+    case WM_RBUTTONUP:
+    case WM_MBUTTONDOWN:
+    case WM_MBUTTONDBLCLK:
+    case WM_MBUTTONUP:
+    case WM_XBUTTONDOWN:
+    case WM_XBUTTONDBLCLK:
+    case WM_XBUTTONUP:
+    case WM_MOUSEWHEEL:
+    case WM_MOUSEHWHEEL:
+    case WM_KEYDOWN:
+    case WM_KEYUP:
+    case WM_SYSKEYDOWN:
+    case WM_SYSKEYUP:
+    case WM_CHAR:
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+    case WM_INPUTLANGCHANGE:
+        return true;
+    default:
+        return false;
+    }
+}
+
+void EnqueueWinMsg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    std::lock_guard lock(g_winMsgMutex);
+    if (g_winMsgQueue.size() < kMaxQueuedWinMsgs) {
+        g_winMsgQueue.push_back({hwnd, msg, wParam, lParam});
+    }
+}
+
+void EnqueueKillFocusAndClearQueue()
+{
+    std::lock_guard lock(g_winMsgMutex);
+    g_winMsgQueue.clear();
+    if (HWND hwnd = g_hwnd.load(std::memory_order_acquire)) {
+        g_winMsgQueue.push_back({hwnd, WM_KILLFOCUS, 0, 0});
     }
 }
 
@@ -447,7 +521,7 @@ void OpenPanelInternal(bool fromBenchPrompt)
         g_imeWantVisible.store(false, std::memory_order_release);
         PostSyncIme(g_hwnd.load(std::memory_order_acquire));
         RecipeService::RequestRefresh();
-        SyncGameInputLock(true);
+        SyncGameInputLock();
     }
 }
 
@@ -490,7 +564,7 @@ bool TryTriggerToggle(const char* source)
     const bool openNow = g_panelOpen.load(std::memory_order_acquire);
     const bool atBench = Hooks::IsAtAlchemyBench();
     spdlog::info("Toggle hotkey ({}) via {}: panelOpen={}, atBench={}",
-                 GetConfig().toggleKeyName, source, openNow, atBench);
+                 GetConfigSnapshot().toggleKeyName, source, openNow, atBench);
 
     if (openNow || atBench) {
         TogglePanel();
@@ -506,7 +580,7 @@ LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         return 0;
     }
 
-    const uint32_t toggleVk = GetConfig().toggleVirtualKey;
+    const uint32_t toggleVk = GetToggleVirtualKey();
     const bool panelOpen = g_panelOpen.load(std::memory_order_acquire);
 
     if (!panelOpen && g_imeSessionActive) {
@@ -537,20 +611,17 @@ LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             ApplyImeStateOnWindowThread(hwnd);
         }
 
-        const LRESULT imguiRes = ImGui_ImplWin32_WndProcHandler(hwnd, msg, wParam, lParam);
+        if (msg == WM_SETCURSOR && LOWORD(lParam) == HTCLIENT) {
+            // Hide OS cursor in client area; ImGui renders software cursor (io.MouseDrawCursor = true).
+            ::SetCursor(nullptr);
+            return TRUE;
+        }
 
-        if (msg == WM_IME_COMPOSITION) {
-            // ImGui_ImplWin32_WndProcHandler already calls DefWindowProcW when context exists.
-            if (ImGui::GetCurrentContext() != nullptr) {
-                return (imguiRes != 0) ? 0 : imguiRes;
-            }
-            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        if (IsImGuiQueuedMessage(msg)) {
+            EnqueueWinMsg(hwnd, msg, wParam, lParam);
         }
 
         if (IsImeMessage(msg)) {
-            if (msg == WM_IME_CHAR && imguiRes != 0) {
-                return 0;
-            }
             return DefWindowProcW(hwnd, msg, wParam, lParam);
         }
 
@@ -561,8 +632,9 @@ LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         }
     }
 
-    return g_origWndProc ? CallWindowProcW(g_origWndProc, hwnd, msg, wParam, lParam)
-                         : DefWindowProcW(hwnd, msg, wParam, lParam);
+    WNDPROC orig = g_origWndProc.load(std::memory_order_acquire);
+    return orig ? CallWindowProcW(orig, hwnd, msg, wParam, lParam)
+                : DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
 void EnsureWindowAndDeviceCaptured(IDXGISwapChain3* swapChain)
@@ -574,6 +646,15 @@ void EnsureWindowAndDeviceCaptured(IDXGISwapChain3* swapChain)
     if (g_windowCaptured.load(std::memory_order_acquire))
         return;
 
+    DXGI_SWAP_CHAIN_DESC desc{};
+    if (FAILED(swapChain->GetDesc(&desc)) || !desc.OutputWindow || desc.BufferCount < 1)
+        return;
+
+    if (!g_capturedSwapChain.load(std::memory_order_acquire)) {
+        g_capturedSwapChain.store(swapChain, std::memory_order_release);
+        spdlog::info("Captured IDXGISwapChain3={}", static_cast<void*>(swapChain));
+    }
+
     if (!g_device.load(std::memory_order_acquire)) {
         ID3D12Device* dev = nullptr;
         if (SUCCEEDED(swapChain->GetDevice(IID_PPV_ARGS(&dev))) && dev) {
@@ -583,31 +664,30 @@ void EnsureWindowAndDeviceCaptured(IDXGISwapChain3* swapChain)
     }
 
     if (!g_hwnd.load(std::memory_order_acquire)) {
-        HWND hwnd = nullptr;
-        DXGI_SWAP_CHAIN_DESC desc{};
-        if (SUCCEEDED(swapChain->GetDesc(&desc)) && desc.OutputWindow) {
-            hwnd = desc.OutputWindow;
-        } else {
-            swapChain->GetHwnd(&hwnd);
-        }
-        if (hwnd) {
-            g_hwnd.store(hwnd, std::memory_order_release);
-            spdlog::info("Captured game HWND={}", static_cast<void*>(hwnd));
-        }
+        g_hwnd.store(desc.OutputWindow, std::memory_order_release);
+        spdlog::info("Captured game HWND={}", static_cast<void*>(desc.OutputWindow));
     }
 
     HWND hwnd = g_hwnd.load(std::memory_order_acquire);
-    if (hwnd && !g_origWndProc) {
-        const LONG_PTR prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&HookedWndProc));
-        if (prev != 0) {
-            g_origWndProc = reinterpret_cast<WNDPROC>(prev);
-            spdlog::info("Installed HookedWndProc on HWND={}", static_cast<void*>(hwnd));
+    if (hwnd && g_origWndProc.load(std::memory_order_acquire) == nullptr) {
+        const LONG_PTR current = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+        if (current != 0 && current != reinterpret_cast<LONG_PTR>(&HookedWndProc)) {
+            g_origWndProc.store(reinterpret_cast<WNDPROC>(current), std::memory_order_release);
+            const LONG_PTR prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&HookedWndProc));
+            if (prev == 0) {
+                g_origWndProc.store(nullptr, std::memory_order_release);
+            } else {
+                if (prev != reinterpret_cast<LONG_PTR>(&HookedWndProc)) {
+                    g_origWndProc.store(reinterpret_cast<WNDPROC>(prev), std::memory_order_release);
+                }
+                spdlog::info("Installed HookedWndProc on HWND={}", static_cast<void*>(hwnd));
+            }
         }
     }
 
     if (g_device.load(std::memory_order_acquire) &&
         g_hwnd.load(std::memory_order_acquire) &&
-        g_origWndProc != nullptr) {
+        g_origWndProc.load(std::memory_order_acquire) != nullptr) {
         g_windowCaptured.store(true, std::memory_order_release);
     }
 }
@@ -615,7 +695,7 @@ void EnsureWindowAndDeviceCaptured(IDXGISwapChain3* swapChain)
 void PollToggleHotkeyFallback()
 {
     static bool s_wasDown = false;
-    const uint32_t vk = GetConfig().toggleVirtualKey;
+    const uint32_t vk = GetToggleVirtualKey();
     HWND hwnd = g_hwnd.load(std::memory_order_acquire);
     if (vk == 0 || vk > 254 || !hwnd) {
         s_wasDown = false;
@@ -633,6 +713,54 @@ void PollToggleHotkeyFallback()
         TryTriggerToggle("AsyncKeyState");
     }
     s_wasDown = isDown;
+}
+
+bool InitImGuiDx12Backend(ID3D12Device* dev, UINT bufCount)
+{
+    static std::vector<UINT> s_freeSrvIndices = []() {
+        std::vector<UINT> v(64);
+        for (UINT i = 0; i < 64; ++i)
+            v[i] = 63 - i;
+        return v;
+    }();
+    static std::mutex s_srvAllocMutex;
+
+    ImGui_ImplDX12_InitInfo initInfo{};
+    initInfo.Device = dev;
+    initInfo.CommandQueue = g_uploadQueue.load(std::memory_order_acquire);
+    initInfo.NumFramesInFlight = static_cast<int>(bufCount);
+    initInfo.RTVFormat = g_rtvFormat;
+    initInfo.DSVFormat = DXGI_FORMAT_UNKNOWN;
+    initInfo.SrvDescriptorHeap = g_srvHeap;
+    initInfo.SrvDescriptorAllocFn = [](ImGui_ImplDX12_InitInfo* info,
+                                       D3D12_CPU_DESCRIPTOR_HANDLE* outCpu,
+                                       D3D12_GPU_DESCRIPTOR_HANDLE* outGpu) {
+        std::lock_guard lock(s_srvAllocMutex);
+        if (s_freeSrvIndices.empty()) {
+            outCpu->ptr = 0;
+            outGpu->ptr = 0;
+            return;
+        }
+        const UINT idx = s_freeSrvIndices.back();
+        s_freeSrvIndices.pop_back();
+        const UINT inc = info->Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        outCpu->ptr = info->SrvDescriptorHeap->GetCPUDescriptorHandleForHeapStart().ptr + static_cast<SIZE_T>(idx) * inc;
+        outGpu->ptr = info->SrvDescriptorHeap->GetGPUDescriptorHandleForHeapStart().ptr + static_cast<UINT64>(idx) * inc;
+    };
+    initInfo.SrvDescriptorFreeFn = [](ImGui_ImplDX12_InitInfo* info,
+                                      D3D12_CPU_DESCRIPTOR_HANDLE cpu,
+                                      D3D12_GPU_DESCRIPTOR_HANDLE /*gpu*/) {
+        std::lock_guard lock(s_srvAllocMutex);
+        const SIZE_T base = info->SrvDescriptorHeap->GetCPUDescriptorHandleForHeapStart().ptr;
+        const UINT inc = info->Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        if (inc > 0 && cpu.ptr >= base) {
+            const UINT idx = static_cast<UINT>((cpu.ptr - base) / inc);
+            if (idx < 64)
+                s_freeSrvIndices.push_back(idx);
+        }
+    };
+
+    return ImGui_ImplDX12_Init(&initInfo);
 }
 
 bool EnsureImGuiInitialized(IDXGISwapChain3* swapChain)
@@ -656,6 +784,8 @@ bool EnsureImGuiInitialized(IDXGISwapChain3* swapChain)
             spdlog::error("CreateCommandQueue(g_uploadQueue) failed: hr=0x{:X}", static_cast<uint32_t>(hr));
             return false;
         }
+        const uint32_t tag = 1;
+        uq->SetPrivateData(kKcd2ModUploadQueueGuid, sizeof(tag), &tag);
         g_uploadQueue.store(uq, std::memory_order_release);
     }
 
@@ -676,10 +806,9 @@ bool EnsureImGuiInitialized(IDXGISwapChain3* swapChain)
         return false;
     }
 
-    if (!g_imguiInitialized) {
-        DXGI_SWAP_CHAIN_DESC desc{};
-        swapChain->GetDesc(&desc);
+    const UINT bufCount = static_cast<UINT>(g_renderTargets.size());
 
+    if (!g_imguiContextCreated) {
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
         ApplyImGuiStyleAndFonts();
@@ -700,55 +829,27 @@ bool EnsureImGuiInitialized(IDXGISwapChain3* swapChain)
             PostSyncIme(g_hwnd.load(std::memory_order_acquire));
         };
 
-        static std::vector<UINT> s_freeSrvIndices = []() {
-            std::vector<UINT> v(64);
-            for (UINT i = 0; i < 64; ++i)
-                v[i] = 63 - i;
-            return v;
-        }();
-        static std::mutex s_srvAllocMutex;
+        g_imguiContextCreated = true;
+    }
 
-        ImGui_ImplDX12_InitInfo initInfo{};
-        initInfo.Device = dev;
-        initInfo.CommandQueue = g_uploadQueue.load(std::memory_order_acquire);
-        initInfo.NumFramesInFlight = static_cast<int>(desc.BufferCount);
-        initInfo.RTVFormat = g_rtvFormat;
-        initInfo.DSVFormat = DXGI_FORMAT_UNKNOWN;
-        initInfo.SrvDescriptorHeap = g_srvHeap;
-        initInfo.SrvDescriptorAllocFn = [](ImGui_ImplDX12_InitInfo* info,
-                                           D3D12_CPU_DESCRIPTOR_HANDLE* outCpu,
-                                           D3D12_GPU_DESCRIPTOR_HANDLE* outGpu) {
-            std::lock_guard lock(s_srvAllocMutex);
-            if (s_freeSrvIndices.empty()) {
-                outCpu->ptr = 0;
-                outGpu->ptr = 0;
-                return;
-            }
-            const UINT idx = s_freeSrvIndices.back();
-            s_freeSrvIndices.pop_back();
-            const UINT inc = info->Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            outCpu->ptr = info->SrvDescriptorHeap->GetCPUDescriptorHandleForHeapStart().ptr + static_cast<SIZE_T>(idx) * inc;
-            outGpu->ptr = info->SrvDescriptorHeap->GetGPUDescriptorHandleForHeapStart().ptr + static_cast<UINT64>(idx) * inc;
-        };
-        initInfo.SrvDescriptorFreeFn = [](ImGui_ImplDX12_InitInfo* info,
-                                          D3D12_CPU_DESCRIPTOR_HANDLE cpu,
-                                          D3D12_GPU_DESCRIPTOR_HANDLE /*gpu*/) {
-            std::lock_guard lock(s_srvAllocMutex);
-            const SIZE_T base = info->SrvDescriptorHeap->GetCPUDescriptorHandleForHeapStart().ptr;
-            const UINT inc = info->Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            if (inc > 0 && cpu.ptr >= base) {
-                const UINT idx = static_cast<UINT>((cpu.ptr - base) / inc);
-                if (idx < 64)
-                    s_freeSrvIndices.push_back(idx);
-            }
-        };
-        if (!ImGui_ImplDX12_Init(&initInfo)) {
+    if (g_imguiInitialized && (g_rtvFormat != g_imguiRtvFormat || bufCount != g_imguiBufferCount)) {
+        spdlog::info("SwapChain format/buffers changed (fmt {}->{}, bufs {}->{}): re-initializing ImGui DX12 backend",
+                     static_cast<int>(g_imguiRtvFormat), static_cast<int>(g_rtvFormat),
+                     g_imguiBufferCount, bufCount);
+        ImGui_ImplDX12_Shutdown();
+        g_imguiInitialized = false;
+    }
+
+    if (!g_imguiInitialized) {
+        if (!InitImGuiDx12Backend(dev, bufCount)) {
             spdlog::error("ImGui_ImplDX12_Init failed");
             return false;
         }
+        g_imguiRtvFormat = g_rtvFormat;
+        g_imguiBufferCount = bufCount;
         g_imguiInitialized = true;
         spdlog::info("ImGui DX12 initialized: buffers={}, rtvFormat={}",
-                     desc.BufferCount, static_cast<int>(g_rtvFormat));
+                     bufCount, static_cast<int>(g_rtvFormat));
     }
 
     return true;
@@ -774,6 +875,15 @@ void RenderFrame(IDXGISwapChain3* swapChain)
     ID3D12CommandQueue* queue = GetActiveDrawQueue();
     if (!queue)
         return;
+
+    std::vector<QueuedWinMsg> queuedMsgs;
+    {
+        std::lock_guard msgLock(g_winMsgMutex);
+        queuedMsgs.swap(g_winMsgQueue);
+    }
+    for (const auto& m : queuedMsgs) {
+        ImGui_ImplWin32_WndProcHandler(m.hwnd, m.msg, m.wParam, m.lParam);
+    }
 
     ImGuiIO& io = ImGui::GetIO();
     io.MouseDrawCursor = true;
@@ -824,19 +934,20 @@ void RenderFrame(IDXGISwapChain3* swapChain)
     ID3D12CommandList* cmdLists[] = { g_cmdList };
     g_origExecuteCommandLists(queue, 1, cmdLists);
 
-    const uint64_t fv = ++g_nextFenceValue;
-    if (SUCCEEDED(queue->Signal(g_fence, fv))) {
-        g_frameFenceValues[backIdx] = fv;
+    const uint64_t nextFv = g_nextFenceValue + 1;
+    if (SUCCEEDED(queue->Signal(g_fence, nextFv))) {
+        g_nextFenceValue = nextFv;
+        g_frameFenceValues[backIdx] = nextFv;
     }
 }
 
 void OnResizeBuffers()
 {
     std::lock_guard lock(g_dxMutex);
+    ReleaseRenderTargets();
     if (g_imguiInitialized) {
         ImGui_ImplDX12_InvalidateDeviceObjects();
     }
-    ReleaseRenderTargets();
 }
 
 void WINAPI HookedExecuteCommandLists(ID3D12CommandQueue* queue, UINT numLists, ID3D12CommandList* const* lists)
@@ -851,18 +962,25 @@ void WINAPI HookedExecuteCommandLists(ID3D12CommandQueue* queue, UINT numLists, 
                 (tid != presentTid && queue == g_lastDirectQueue.load(std::memory_order_acquire));
 
             if (!isFastMatch) {
-                D3D12_COMMAND_QUEUE_DESC desc = queue->GetDesc();
-                if (desc.Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
-                    ID3D12Device* qDev = nullptr;
-                    bool match = false;
-                    if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&qDev)))) {
-                        match = (qDev == dev);
-                        qDev->Release();
-                    }
-                    if (match) {
-                        g_lastDirectQueue.store(queue, std::memory_order_release);
-                        if (tid == presentTid) {
-                            g_presentThreadQueue.store(queue, std::memory_order_release);
+                uint32_t modTag = 0;
+                UINT tagSize = sizeof(modTag);
+                const bool isModUploadQueue =
+                    SUCCEEDED(queue->GetPrivateData(kKcd2ModUploadQueueGuid, &tagSize, &modTag)) &&
+                    tagSize == sizeof(modTag);
+                if (!isModUploadQueue) {
+                    D3D12_COMMAND_QUEUE_DESC desc = queue->GetDesc();
+                    if (desc.Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+                        ID3D12Device* qDev = nullptr;
+                        bool match = false;
+                        if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&qDev)))) {
+                            match = (qDev == dev);
+                            qDev->Release();
+                        }
+                        if (match) {
+                            g_lastDirectQueue.store(queue, std::memory_order_release);
+                            if (tid == presentTid) {
+                                g_presentThreadQueue.store(queue, std::memory_order_release);
+                            }
                         }
                     }
                 }
@@ -872,36 +990,50 @@ void WINAPI HookedExecuteCommandLists(ID3D12CommandQueue* queue, UINT numLists, 
     g_origExecuteCommandLists(queue, numLists, lists);
 }
 
-HRESULT WINAPI HookedPresent(IDXGISwapChain3* swapChain, UINT syncInterval, UINT flags)
+bool IsOtherSwapChain(const IDXGISwapChain* swapChain)
 {
+    const IDXGISwapChain3* captured = g_capturedSwapChain.load(std::memory_order_acquire);
+    return captured != nullptr && swapChain != captured;
+}
+
+void HandlePresent(IDXGISwapChain3* swapChain, UINT flags)
+{
+    if (IsOtherSwapChain(swapChain))
+        return;
+
     if (!t_inPresent && (flags & DXGI_PRESENT_TEST) == 0) {
         ScopedBoolGuard guard(t_inPresent);
         g_presentThreadId.store(GetCurrentThreadId(), std::memory_order_release);
         RenderFrame(swapChain);
     }
+}
+
+HRESULT WINAPI HookedPresent(IDXGISwapChain3* swapChain, UINT syncInterval, UINT flags)
+{
+    HandlePresent(swapChain, flags);
     return g_origPresent(swapChain, syncInterval, flags);
 }
 
 HRESULT WINAPI HookedPresent1(IDXGISwapChain3* swapChain, UINT syncInterval, UINT flags, const DXGI_PRESENT_PARAMETERS* params)
 {
-    if (!t_inPresent && (flags & DXGI_PRESENT_TEST) == 0) {
-        ScopedBoolGuard guard(t_inPresent);
-        g_presentThreadId.store(GetCurrentThreadId(), std::memory_order_release);
-        RenderFrame(swapChain);
-    }
+    HandlePresent(swapChain, flags);
     return g_origPresent1(swapChain, syncInterval, flags, params);
 }
 
 HRESULT WINAPI HookedResizeBuffers(IDXGISwapChain* swapChain, UINT bufferCount, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags)
 {
-    OnResizeBuffers();
+    if (!IsOtherSwapChain(swapChain)) {
+        OnResizeBuffers();
+    }
     return g_origResizeBuffers(swapChain, bufferCount, w, h, fmt, flags);
 }
 
 HRESULT WINAPI HookedResizeBuffers1(IDXGISwapChain3* swapChain, UINT bufferCount, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags,
                                     const UINT* nodeMask, IUnknown* const* presentQueue)
 {
-    OnResizeBuffers();
+    if (!IsOtherSwapChain(swapChain)) {
+        OnResizeBuffers();
+    }
     return g_origResizeBuffers1(swapChain, bufferCount, w, h, fmt, flags, nodeMask, presentQueue);
 }
 
@@ -1021,8 +1153,9 @@ void ClosePanel()
     if (g_panelOpen.compare_exchange_strong(expected, false, std::memory_order_acq_rel)) {
         spdlog::info("Panel closed");
         g_imeWantVisible.store(false, std::memory_order_release);
+        EnqueueKillFocusAndClearQueue();
         PostSyncIme(g_hwnd.load(std::memory_order_acquire));
-        SyncGameInputLock(false);
+        SyncGameInputLock();
     }
 }
 
